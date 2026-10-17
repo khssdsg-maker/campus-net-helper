@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net.NetworkInformation;
@@ -1160,8 +1160,32 @@ namespace CampusNetHelper
         /// <summary>连续探测失败多少次才判定掉线。探测本身有抖动，一次失败不能作数。</summary>
         private const int PortalOfflineStrikes = 2;
 
+        /// <summary>
+        /// 只是"超时/被墙"（没有看到 302）时，要连续失败多少次才认掉线。
+        ///
+        /// ⚠️ 为什么比 PortalOfflineStrikes 大一倍（2026-10-17）：
+        ///   超时这种失败**不足以证明认证失效** —— 出口可能临时拦了一下，
+        ///   也可能只是这一次请求没回来。而"判掉线"的代价很大：
+        ///   会触发一轮完整的自动重新认证（开窗口、认验证码、提交），
+        ///   既有失败记录风险，也会打断用户正在干的事。
+        ///   所以只看到超时就要求更硬的条件（并且要网关也不通，见下面判断）。
+        ///
+        ///   而看到 302 跳认证页 = 网关亲口说"你没认证"，那是硬证据，
+        ///   用 PortalOfflineStrikes 就够。
+        /// </summary>
+        private const int PortalSoftFailStrikes = 4;
+
         private int _portalFailStreak = 0;
         private bool _portalOnline = false;
+
+        /// <summary>
+        /// 是否正在做"判掉线前的复探"（2026-10-17）。
+        ///
+        /// ⚠️ 作用：复探是后台线程跑的，这段时间里 TickPortal 每秒还会进来。
+        ///    如果不挡一下，会出现"复探还没回来，又看到旧的失败计数，于是再排一次复探"
+        ///    —— 排一堆重复请求，还可能并发判两次掉线、开两轮重新认证。
+        /// </summary>
+        private bool _portalRechecking = false;
 
         /// <summary>
         /// 网页认证模式的主循环。
@@ -1242,16 +1266,119 @@ namespace CampusNetHelper
             }
             else
             {
-                // 探测抖动保护：连续失败才认，避免网络一卡就弹"掉线"
-                _portalFailStreak++;
-                if (_portalFailStreak < PortalOfflineStrikes) return;
+                // ============================================================
+                // 判定"到底断没断"（2026-10-17 重写，修"认证还有效却说失效"）
+                //
+                // ⚠️⚠️ 老代码的致命缺陷：它在这里 `_portalFailStreak++`，
+                //    而本方法是**每秒**跳一次的 DispatcherTimer，
+                //    探测结果却有 **5 秒缓存**（NetProbe.CacheMs）。
+                //    于是一次真实探测失败，接下来 5 个 tick 读到的都是同一个 false，
+                //    "连续 2 次不通"**两秒内就凑齐了** —— 实际只失败了 1 次！
+                //
+                //    后果就是海辰 2026-10-16 的日志：
+                //      18:54:11 判掉线 → 18:54:13 恢复 → 18:54:21 又判掉线
+                //    网络其实一直好好的，只是那一次探测超时了。
+                //
+                // ✅ 现在改为读 NetProbe 里"**真实探测**的连续失败次数" ——
+                //    它只在真的又发了一次请求、又失败时才 +1，缓存重复读不会加。
+                //
+                // ✅ 并且区分两种失败（这决定了要不要真的重新认证）：
+                //      · 被 302 跳到认证页 → 网关亲口说没认证 = 硬证据，2 次就认
+                //      · 只是超时/被墙     → 认证可能还好着，要 4 次 **且** 网关也不通
+                // ============================================================
+                int realFails = NetProbe.ConsecFailCount();
+                bool sawRedirect = NetProbe.LastFailWasRedirect();
 
-                if (_portalOnline)
+                // 先用真实失败次数同步本地计数（它只用于状态显示，不再当判据）
+                _portalFailStreak = realFails;
+
+                // ⚠️ 2026-10-17：**判定掉线之前，强制真探一次**。
+                //    理由：走到这里时手上的 false 可能来自 5 秒前的缓存，
+                //    而网络早就恢复了 —— 拿它判掉线等于凭空开一轮重新认证。
+                //    这一条是"假掉线"的最后一道保险：
+                //    真断了的话这次强制探测必然又失败（不亏）；
+                //    已经好了的话它会立刻把连续失败清零，本轮直接不判掉线。
+                //
+                //    成本：只有"看起来要判掉线"的时候才多花一次请求
+                //    （正常上网时根本走不到这里），不会增加日常开销。
+                bool willJudge = ShouldJudgeOffline(realFails, sawRedirect);
+
+                if (willJudge)
+                {
+                    // ⚠️ 复探只排一次 —— 否则每秒 tick 都会排一个新的，
+                    //    复探回来时可能同时判两次掉线、开两轮重新认证。
+                    if (_portalRechecking) return;
+
+                    // ⚠️⚠️ 这里**绝不能**在 UI 线程上同步发请求 ——
+                    //    TickPortal 是 DispatcherTimer 回调，跑在 UI 线程；
+                    //    NetProbe.Online(true) 的超时是 6 秒，一旦卡住就是
+                    //    "界面冻 6 秒"（这正是 2026-10-01 审计修过的老问题）。
+                    //    所以：丢给后台线程去复探，本轮先**不判掉线**，
+                    //    等复探结果回来由它自己决定（见下面 PortalRecheckThenJudge）。
+                    NetProbe.Invalidate();
+                    _portalRechecking = true;
+                    Log.Info("网页认证模式：判掉线前复探一次（后台，避免卡界面）");
+                    ThreadPool.QueueUserWorkItem(delegate(object st)
+                    {
+                        bool freshNow = false;
+                        try { freshNow = NetProbe.Online(true); }
+                        catch { }
+                        try
+                        {
+                            Dispatcher.BeginInvoke(new Action(delegate()
+                            {
+                                try
+                                {
+                                    _portalRechecking = false;
+                                    if (freshNow)
+                                    {
+                                        Log.Info("网页认证模式：复探确认是通的 —— "
+                                            + "这轮不算掉线（此前的失败判为抖动）");
+                                        _portalFailStreak = 0;
+                                        return;
+                                    }
+                                    // 复探仍不通：按最新的真实计数判断
+                                    int f = NetProbe.ConsecFailCount();
+                                    bool redir = NetProbe.LastFailWasRedirect();
+                                    if (ShouldJudgeOffline(f, redir))
+                                        JudgePortalOffline(f, redir);
+                                }
+                                catch { }
+                            }), System.Windows.Threading.DispatcherPriority.Background);
+                        }
+                        catch { }
+                    });
+                    return;
+                }
+
+                // 走到这里 = 已经过了阈值，但还没做"复探确认"。
+                // ⚠️ 下一轮 tick 会先做复探（见上面的 willJudge 分支），
+                //    复探确认不通才真的判掉线。
+                //    这里**什么都不做**，等复探的结论。
+                return;
+            }
+        }
+
+        /// <summary>
+        /// 真正执行"判定掉线"这一动作（2026-10-17 从 TickPortal 里抽出来）。
+        ///
+        /// ⚠️ 为什么抽出来：判掉线现在有**两个入口** ——
+        ///    ① 复探（后台线程）确认不通之后回来判；
+        ///    ② 已经被网关 302 重定向（硬证据）时可以直接判。
+        ///    判据散成两份必然漂移（本项目反复踩过的"判据分叉"），所以收成一个方法。
+        /// </summary>
+        private void JudgePortalOffline(int realFails, bool sawRedirect)
+        {
+            if (!_portalOnline) return;   // 已经是掉线态，不重复判
+
+            {
                 {
                     _portalOnline = false;
                     _connectedAt = DateTime.MinValue;
                     if (lblOnlineTime != null) lblOnlineTime.Text = "";
-                    Log.Warn("网页认证模式：连续 " + _portalFailStreak + " 次探测不通，判定已掉线");
+                    Log.Warn("网页认证模式：真实探测连续 " + realFails + " 次不通"
+                        + (sawRedirect ? "（且被网关重定向到认证页）" : "（无重定向，按超时处理）")
+                        + "，判定已掉线");
                     AddHistory("认证可能已失效 · 需要重新认证");
 
                     // ⭐ 判定掉线的那一刻，把自动重连武装起来。
@@ -1662,6 +1789,27 @@ namespace CampusNetHelper
         {
             return IsPortalMode() ? "portal" : "dial";
         }
+
+        /// <summary>
+        /// 【纯判据】基于真实失败次数，该不该判掉线？（2026-10-17 新增）
+        ///
+        /// ⚠️ 为什么抽成 static 纯函数：这是"假掉线"这个 bug 的**核心判据**，
+        ///    而它出的一次错（把缓存重复读当成多次失败）害了整整治了两周。
+        ///    纯函数才能被自测直接断言 —— 留在 TickPortal 里就只能靠真机碰运气。
+        ///
+        /// 规则：
+        ///   被网关重定向过（硬证据：网关亲口说"你没认证"）→ 2 次就认
+        ///   只是超时/被墙（不足以证明认证失效）        → 要 4 次才认
+        /// </summary>
+        internal static bool ShouldJudgeOffline(int realFailCount, bool sawRedirect)
+        {
+            if (sawRedirect) return realFailCount >= PortalOfflineStrikes;
+            return realFailCount >= PortalSoftFailStrikes;
+        }
+
+        /// <summary>自测出口：暴露两个阈值（断言用，不改状态）。</summary>
+        internal static int DebugOfflineStrikes() { return PortalOfflineStrikes; }
+        internal static int DebugSoftFailStrikes() { return PortalSoftFailStrikes; }
 
         /// <summary>
         /// 自测出口：把一个假的"掉线"喂给判定逻辑，看会不会武装自动重连。

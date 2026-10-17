@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Threading;
@@ -83,6 +83,62 @@ namespace CampusNetHelper
         private static DateTime _cachedAt = DateTime.MinValue;
         private static int _probing;
 
+        // ------------------------------------------------------------------
+        // 连续失败计数（2026-10-17 新增，修"认证还有效却说失效"）
+        //
+        // ⚠️ 为什么这个计数器必须放在**这里**、而不是放调用方（MainWindow.TickPortal）：
+        //    调用方是每秒跳一次的 DispatcherTimer，而探测结果的缓存是 5 秒。
+        //    也就是说**一次真实探测失败，接下来 5 秒里每个 tick 读到的都是同一个 false**。
+        //    老代码在调用方 `_portalFailStreak++`，等于把"1 次失败"数成了"5 次失败" ——
+        //    门槛写的是"连续 2 次不通"，实际**一次失败就够判掉线**了。
+        //    海辰 2026-10-16 的日志里，18:54:11 判掉线、18:54:13 就"恢复"、
+        //    8 秒后又判掉线，就是这条链路造成的假掉线。
+        //
+        //    计数器放在**真正发请求的地方**，它才数得准：
+        //    只有 ProbeOnce 真的又跑了一次、又失败了，才 +1。缓存被重复读不会加。
+        // ------------------------------------------------------------------
+        private static int _consecFail;
+        private static DateTime _lastProbeAt = DateTime.MinValue;
+
+        // 本次探测是否"被网关劫持/重定向"（= 认证确实失效了，而非探测被墙）
+        private static bool _failWasRedirectThisProbe;
+        private static bool _lastFailWasRedirect;
+
+        /// <summary>
+        /// 连续多少次**真实探测**失败了（缓存被重复读取不会累加）。
+        ///
+        /// 调用方据此判"到底断没断" —— 这是唯一可信的判据，
+        /// 不要再自己按 tick 次数数（那会把一次失败数成很多次）。
+        /// </summary>
+        public static int ConsecFailCount()
+        {
+            lock (_lock) { return _consecFail; }
+        }
+
+        /// <summary>
+        /// 最近一次失败是不是**被网关重定向**（302/303 跳认证页，或返回了劫持页面）。
+        ///
+        /// ⚠️ 这条为什么重要（2026-10-17）：
+        ///   探测"失败"有两种完全不同的原因 ——
+        ///     ① 被网关 302 跳到认证页 → **认证真的失效了**，必须重新认证；
+        ///     ② 请求超时 / 被出口拦掉 → 认证可能还好好的，只是这一次没探到。
+        ///   老代码把两者一律当"掉线"，于是一次网络抖动就触发一轮完整的重新认证。
+        ///   海辰的日志里"判掉线 → 0.7 秒后恢复"反复出现，就是②被当成①。
+        ///
+        ///   有了这个标记，调用方就能要求"必须看到 302 才认掉线"，
+        ///   而单纯的超时只要不是连续多次，就继续观察。
+        /// </summary>
+        public static bool LastFailWasRedirect()
+        {
+            lock (_lock) { return _lastFailWasRedirect; }
+        }
+
+        /// <summary>最近一次**真实探测**发生的时刻（从未探过返回 DateTime.MinValue）。</summary>
+        public static DateTime LastProbeAt()
+        {
+            lock (_lock) { return _lastProbeAt; }
+        }
+
         /// <summary>最近一次探测结果（可能来自缓存）。</summary>
         /// <param name="force">true = 无视缓存，立刻真发一次请求。用户点「立即连接」这类场景用。</param>
         public static bool Online(bool force)
@@ -102,6 +158,16 @@ namespace CampusNetHelper
             {
                 _cached = ok;
                 _cachedAt = DateTime.Now;
+                // ⚠️ 连续失败计数只在**真实探测**过后才动（这个方法就是真实探测）。
+                //    缓存命中的那条早退路径（上面的 return _cached）不该动它 ——
+                //    否则又变成"一次失败数成多次"了。
+                _lastProbeAt = _cachedAt;
+                if (ok) { _consecFail = 0; _lastFailWasRedirect = false; }
+                else
+                {
+                    _consecFail++;
+                    _lastFailWasRedirect = _failWasRedirectThisProbe;
+                }
             }
             return ok;
         }
@@ -176,6 +242,7 @@ namespace CampusNetHelper
 
         private static bool ProbeOnce()
         {
+            _failWasRedirectThisProbe = false;
             try
             {
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(ProbeUrl);
@@ -195,24 +262,40 @@ namespace CampusNetHelper
                     int code = (int)resp.StatusCode;
                     if (code == 204) return true;   // 正常联通
 
+                    // ⚠️ 2026-10-17：3xx = 被重定向到认证页 = **认证真的失效了**。
+                    //    这是"掉线"最硬的证据，比超时可靠得多（超时可能只是被墙）。
+                    if (code >= 300 && code < 400)
+                    {
+                        _failWasRedirectThisProbe = true;
+                        return false;
+                    }
+
                     // 200 也可能是劫持页：只有响应体极小才认为是真的 204 语义
                     using (System.IO.Stream s = resp.GetResponseStream())
                     {
                         byte[] buf = new byte[512];
                         int n = s == null ? 0 : s.Read(buf, 0, buf.Length);
-                        return n <= 8;
+                        if (n <= 8) return true;
+
+                        // 200 + 一大堆内容 = 被塞了门户/广告页 = 认证失效
+                        _failWasRedirectThisProbe = true;
+                        return false;
                     }
                 }
             }
             catch (WebException wex)
             {
-                // 有响应但状态码不是 2xx（多半是 302 跳认证页）→ 不算通
-                if (wex.Response != null) return false;
+                // 有响应但状态码不是 2xx（多半是 302 跳认证页）→ 不算通，
+                // 且这是"认证失效"的确证
+                if (wex.Response != null)
+                {
+                    _failWasRedirectThisProbe = true;
+                    return false;
+                }
 
                 // 连响应都没有：可能是超时，也可能是 ICMP/HTTP 被出口拦了。
-                // 这里 fail-open 会误报"有网"，fail-closed 会误报"断网"，
-                // 两难。选 fail-closed，但由调用方配合"上一次的结果"做平滑
-                // （见 MainWindow 里的连续失败判定）。
+                // ⚠️ 这里**不**置 redirect 标记 —— 这种失败不足以断定认证失效，
+                //    由调用方结合连续次数和网关可达性再判（2026-10-17 改）。
                 return false;
             }
             catch

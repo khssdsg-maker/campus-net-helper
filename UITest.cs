@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Text;
 using System.Windows;
@@ -58,6 +58,7 @@ namespace CampusNetHelper
                 TestWebUrlStore();
                 TestKeepAliveLogQuiet();
                 TestPortalAutoReconnect();
+                TestFalseOfflineGuard();
                 TestFirstRunTip();
                 TestAppIcon();
                 TestAccountDeleteNoResurrect();
@@ -3128,6 +3129,83 @@ namespace CampusNetHelper
         ///   ④ 静默/后台场景不发窗口，改成发托盘气泡等用户点（避免游戏时弹窗）
         ///   ⑤ 网络恢复后计数归零，下次掉线能重新开始
         /// </summary>
+        /// <summary>
+        /// 2026-10-17 新增：**"假掉线"判据**（修"认证还有效却一直说失效"）。
+        ///
+        /// 海辰报的现象：认证明明还有效，程序却反复说"认证失效"，然后一直重复认证。
+        ///
+        /// 根因（两个 bug 叠加）：
+        ///   ① TickPortal 每秒跳一次，而 NetProbe 的探测缓存是 5 秒 ——
+        ///      一次真实失败，接下来 5 个 tick 读到同一个 false，
+        ///      "连续 2 次不通"2 秒内就凑齐。实际只失败了 1 次。
+        ///   ② 判据不区分"被网关 302 踢回认证页"（认证真失效）
+        ///      和"请求超时"（可能只是抖动）。
+        ///
+        /// 日志实证（10-16）：18:54:11 判掉线 → 18:54:13 恢复 → 18:54:21 又判掉线；
+        /// 128 次判掉线里有 39 次在 0.5~5 秒内就自己"恢复"了 ——
+        /// 真实的重新认证（开页面+认验证码+提交）不可能这么快。
+        /// </summary>
+        private static void TestFalseOfflineGuard()
+        {
+            W("");
+            W("---- 用例：假掉线判据（2026-10-17）----");
+            bool ok = true;
+
+            int hard = MainWindow.DebugOfflineStrikes();
+            int soft = MainWindow.DebugSoftFailStrikes();
+            W("阈值：看到网关重定向 = " + hard + " 次；只是超时 = " + soft + " 次");
+
+            // ① 只超时、失败 1 次 -> **不许**判掉线（这正是老代码的错）
+            bool a = MainWindow.ShouldJudgeOffline(1, false);
+            W("① 超时失败 1 次 → 判掉线 = " + a + "（期望 False —— 老代码这里会误判）");
+            ok = ok && !a;
+
+            // ② 只超时、失败 2 次 -> 仍然不判（超时不足以证明认证失效）
+            bool b = MainWindow.ShouldJudgeOffline(2, false);
+            W("② 超时失败 2 次 → 判掉线 = " + b + "（期望 False —— 要给抖动留余地）");
+            ok = ok && !b;
+
+            // ③ 只超时、失败到阈值 -> 该判
+            bool c = MainWindow.ShouldJudgeOffline(soft, false);
+            W("③ 超时失败 " + soft + " 次 → 判掉线 = " + c + "（期望 True）");
+            ok = ok && c;
+
+            // ④ **被网关重定向** + 2 次 -> 该判（硬证据，不必等更久）
+            bool d = MainWindow.ShouldJudgeOffline(hard, true);
+            W("④ 被网关重定向 + " + hard + " 次 → 判掉线 = " + d
+                + "（期望 True —— 网关亲口说没认证，是硬证据）");
+            ok = ok && d;
+
+            // ⑤ 重定向 + 1 次 -> 还不判（单次可能只是跳转页面本身的问题）
+            bool e = MainWindow.ShouldJudgeOffline(1, true);
+            W("⑤ 被网关重定向 + 1 次 → 判掉线 = " + e + "（期望 False，单次不作数）");
+            ok = ok && !e;
+
+            // ⑥ 关键不对称：同样失败 2 次，超时不判、重定向要判
+            bool f1 = MainWindow.ShouldJudgeOffline(2, false);
+            bool f2 = MainWindow.ShouldJudgeOffline(2, true);
+            W("⑥ 同样失败 2 次：超时→" + f1 + " / 重定向→" + f2
+                + "（期望 False / True —— 这就是「硬证据优先」）");
+            ok = ok && !f1 && f2;
+
+            // ⑦ 0 次失败绝不判
+            bool g = MainWindow.ShouldJudgeOffline(0, false) || MainWindow.ShouldJudgeOffline(0, true);
+            W("⑦ 失败 0 次 → 判掉线 = " + g + "（期望 False）");
+            ok = ok && !g;
+
+            // ⑧ 软阈值必须比硬阈值大（否则"区分"就没意义了）
+            bool h = soft > hard;
+            W("⑧ 软阈值(" + soft + ") > 硬阈值(" + hard + ") = " + h
+                + "（期望 True —— 超时要比重定向更谨慎）");
+            ok = ok && h;
+
+            W("");
+            W("结果：" + (ok
+                ? "通过 —— 只有「被网关重定向」或「连续多次超时」才判掉线；"
+                  + "单次抖动不再触发一整轮重新认证。"
+                : "不通过 —— 判据不对，见上面逐项。"));
+        }
+
         private static void TestPortalAutoReconnect()
         {
             W("");
