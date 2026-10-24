@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
@@ -112,6 +112,9 @@ namespace CampusNetHelper
         /// </summary>
         private string _captchaKey = "";
 
+        /// <summary>最近一次已自动采集存档的验证码 key（同一张图只采集一次）。</summary>
+        private string _collectSavedKey = "";
+
         /// <summary>用户当前填在验证码框里的内容（每秒读一次）。</summary>
         private string _captchaTyped = "";
 
@@ -121,6 +124,15 @@ namespace CampusNetHelper
         /// <summary>等图片真正下载完再抠图的短轮询。</summary>
         private DispatcherTimer _captchaPoll;
         private int _captchaPollLeft = 0;
+
+        // 自动攒图（2026-10-24）：定时替用户点「换一张」，每张新图由抠图处的钩子
+        // 自动存档进 captcha-collect\。只取图、绝不提交登录。
+        private Button btnCollectCaptcha;
+        private DispatcherTimer _collectTimer;
+        private int _collectBaseline = 0;
+
+        /// <summary>「采集开关关着」这条日志每个窗口会话只记一笔（不然换一张图就刷一屏）。</summary>
+        private bool _collectSwitchHintShown = false;
 
         /// <summary>手动点「重新抠图」失败时不要把整行藏掉（用户是主动来要结果的，得给他回话）。</summary>
         private bool _captchaPollKeepRow = false;
@@ -515,6 +527,7 @@ namespace CampusNetHelper
             Loaded += (s, e) => { Navigate(txtUrl.Text, true); };
             Closed += delegate(object s, EventArgs e)
             {
+                if (_collectTimer != null) _collectTimer.Stop();   // 攒图定时器随窗口关停
                 try
                 {
                     if (_captchaPoll != null) _captchaPoll.Stop();
@@ -850,6 +863,21 @@ namespace CampusNetHelper
             btnNewCaptcha.VerticalAlignment = VerticalAlignment.Top;
             btnNewCaptcha.ToolTip = "让页面重新要一张验证码图（页面上的那格也会跟着变）";
             rowCaptcha.Children.Add(btnNewCaptcha);
+
+            // 自动攒图（2026-10-24 海辰提议）：点一下就自动连续换图+存档，
+            // 攒验证码训练素材；再点一次停止。只向服务器要图，绝不提交登录。
+            // ⚠️ 仅测试版显示（海辰拍板：自动收集是开发工具，不进用户版）——
+            //    正式版一个多余按钮都不给用户看。
+            if (MainWindow.IsTestBuild())
+            {
+                btnCollectCaptcha = MainWindow.MakeGhostButton("攒图", OnToggleCollectCaptcha);
+                btnCollectCaptcha.FontSize = 12;
+                btnCollectCaptcha.Margin = new Thickness(8, 0, 0, 0);
+                btnCollectCaptcha.VerticalAlignment = VerticalAlignment.Top;
+                btnCollectCaptcha.ToolTip = "自动连续「换一张」并把每张新图存档（只取图、绝不提交登录）"
+                                           + " —— 攒识别模型的训练素材，再点一次停止";
+                rowCaptcha.Children.Add(btnCollectCaptcha);
+            }
 
             // C9 第二阶段：「自动填写」——识别出候选**填进框**，仅此而已。
             // ⚠️ 这个按钮绝不会点登录、也不会调用任何 submit。识别错一位就会在学校端
@@ -1573,6 +1601,45 @@ namespace CampusNetHelper
 
                 Log.Info("验证码已抠出（原图 " + w + "×" + h + "）");
 
+                // 每张新图自动存档一份（无标注）到 captcha-collect\：
+                // 口算识别模型缺真实训练样本，靠日常使用的换图循环攒库，
+                // 攒够一批交给 AI 转写。用 key 去重 —— 同一张图只存一次
+                // （自动填表的驱动者会反复对同一张图进来，不能重复存）。
+                // 尺寸门槛（w>=120）：真题口算图是 200×60；自测的假门户图只有 64×20、
+                // 旧 4 位题是 80×24 —— 都不许混进训练素材库。
+                // 仅测试版（2026-10-24 海辰拍板：自动收集是开发工具，不进用户版）。
+                // 2026-10-25：开关关着时不再静默跳过 —— 每个窗口会话留一笔日志说明原因。
+                // （海辰报「攒图没做好」，根因就是开关关着：图没存、日志里还一个字都没有，
+                //   最后是翻 settings.txt 才破的案。以后日志自己会说话。）
+                bool collectSwitchOn = true;
+                if (w >= 120 && MainWindow.IsTestBuild())
+                {
+                    collectSwitchOn = CaptchaAssist.SampleCollectEnabled(ConfigStore.LoadSettings());
+                    if (!collectSwitchOn && !_collectSwitchHintShown)
+                    {
+                        _collectSwitchHintShown = true;
+                        Log.Info("测试版自动采集未存图：设置里「记下验证码样本」是关的（点「攒图」可顺手打开）");
+                    }
+                }
+                if (w >= 120
+                    && MainWindow.IsTestBuild()
+                    && collectSwitchOn
+                    && key != _collectSavedKey)
+                {
+                    string cerr;
+                    string cname = CaptchaAssist.SaveCollectImage(png, out cerr);
+                    if (cname.Length > 0)
+                    {
+                        _collectSavedKey = key;
+                        Log.Info("验证码已自动采集: " + cname
+                                 + "（累计 " + CaptchaAssist.CountCollect() + " 张，用于训练库）");
+                    }
+                    else
+                    {
+                        Log.Warn("验证码自动采集失败: " + cerr);
+                    }
+                }
+
                 // 自动登录的重试流程在等新图 —— 图到手了就接着走下一次
                 if (_autoAuthWaitNext)
                 {
@@ -1633,6 +1700,82 @@ namespace CampusNetHelper
         /// 为什么不是程序去请求：见 CaptchaAssist.BuildRefreshJs 的注释 ——
         /// 只有让页面自己请求，服务端换的答案和页面换的图才是同一个动作。
         /// </summary>
+        /// <summary>
+        /// 「攒图」开关：开着时每 ~1.2 秒替用户点一次「换一张」，新图到手自动存档。
+        /// 节奏必须等上一张新图真正到手（_captchaPng 非空）再点下一次 ——
+        /// 连点太快门户会把请求丢掉，白白漏图。
+        /// </summary>
+        private void OnToggleCollectCaptcha()
+        {
+            if (_collectTimer != null && _collectTimer.IsEnabled)
+            {
+                _collectTimer.Stop();
+                if (btnCollectCaptcha != null) btnCollectCaptcha.Content = "攒图";
+                SetCaptchaHint("已停止攒图。本次新攒 "
+                               + (CaptchaAssist.CountCollect() - _collectBaseline) + " 张。");
+                return;
+            }
+            if (!MainWindow.IsTestBuild()) return;   // 双保险：正式版不应走到这
+            if (!CaptchaAssist.SampleCollectEnabled(ConfigStore.LoadSettings()))
+            {
+                // 2026-10-25 修「攒图没做好」：海辰机器上这个开关恰好是关的，老代码只在
+                // 小字提示栏闪一句就返回 —— 按钮看着就是死的（计数不动、一张图都不存）。
+                // 改成明着问一次：选「是」就顺手把开关打开（读-合并-写，不覆盖别的设置），
+                // 之后被动自动采集也跟着生效，不用再进设置里翻。
+                MessageBoxResult mr = MessageBox.Show(
+                    "攒图要先把「设置」里的「记下验证码样本」打开。\n\n"
+                    + "图片只存在这台电脑上，不联网、不上传。\n现在打开并开始攒图吗？",
+                    MainWindow.AppDisplayName(), MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (mr != MessageBoxResult.Yes)
+                {
+                    SetCaptchaHint("已保持关闭（以后想攒图再点这里）。");
+                    return;
+                }
+                try
+                {
+                    Dictionary<string, string> disk = ConfigStore.LoadSettings();
+                    ConfigStore.SetBool(disk, CaptchaAssist.SampleCollectKey, true);
+                    string msg;
+                    ConfigStore.SaveSettings(disk, out msg);
+                    Log.Info("攒图：已顺手打开「记下验证码样本」开关");
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("攒图：打开样本采集开关失败: " + ex.Message);
+                    SetCaptchaHint("打开失败，请到「设置」里手动勾「记下验证码样本」。");
+                    return;
+                }
+            }
+            _collectBaseline = CaptchaAssist.CountCollect();
+            if (_collectTimer == null)
+            {
+                _collectTimer = new DispatcherTimer();
+                _collectTimer.Interval = TimeSpan.FromMilliseconds(1200);
+                _collectTimer.Tick += delegate
+                {
+                    // 页面离开/登录成功后验证码行没了 → 自动停，别在空页面上点
+                    if (rowCaptcha == null || rowCaptcha.Visibility != Visibility.Visible)
+                    {
+                        _collectTimer.Stop();
+                        if (btnCollectCaptcha != null) btnCollectCaptcha.Content = "攒图";
+                        return;
+                    }
+                    // 上一张还没到手就再等等（换了图 _captchaPng 会被清空）
+                    if (_captchaPng == null || _captchaPng.Length == 0) return;
+                    OnCaptchaRefresh();
+                    if (btnCollectCaptcha != null)
+                    {
+                        btnCollectCaptcha.Content = "攒图中·"
+                            + (CaptchaAssist.CountCollect() - _collectBaseline);
+                    }
+                };
+            }
+            _collectTimer.Start();
+            if (btnCollectCaptcha != null) btnCollectCaptcha.Content = "攒图中·0";
+            SetCaptchaHint("开始攒图：自动连续换验证码图并存档（只取图、不提交登录），再点一次停止。");
+            Log.Info("自动攒图开启（基线 " + _collectBaseline + " 张）");
+        }
+
         private void OnCaptchaRefresh()
         {
             try

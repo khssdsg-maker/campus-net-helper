@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -636,6 +636,94 @@ namespace CampusNetHelper
             {
                 if (!Directory.Exists(FailsDir)) return 0;
                 return Directory.GetFiles(FailsDir, "fail-*.png").Length;
+            }
+            catch { return 0; }
+        }
+
+        // ==================================================================
+        // 口算验证码自动采集（2026-10-24 海辰提议）
+        //
+        // 为什么直接在程序里攒：口算识别模型缺真实训练样本（239 张已到瓶颈），
+        // 而程序每次开机自愈/换一张都会从页面拿到**全新的**验证码图 ——
+        // 与其让海辰手动右键另存几百张，不如程序自己攒，攒够给 AI 标注建库。
+        //
+        // ⚠️ 与 captcha-samples / captcha-fails 都分开（那个按"带答案/失败留证"分），
+        //    这个目录里的图**没有任何标注**，专门留给后续人工/AI 转写。
+        // ⚠️ 与失败留证共用同一个采集开关 —— 用户关掉采集，这里也一起关。
+        // ==================================================================
+
+        private const string CollectDirName = "captcha-collect";
+
+        /// <summary>采集保留条数上限。一张约 1.5KB，3000 张 ≈ 4.5MB（够训两轮，不无限涨）。</summary>
+        public const int KeepNewestCollect = 3000;
+
+        public static string CollectDir
+        {
+            get { return Path.Combine(ConfigStore.AppDataDir, CollectDirName); }
+        }
+
+        /// <summary>
+        /// 存一张验证码原图（无标注，供后续转写建训练库）。
+        /// 文件名：raw-yyyyMMdd-HHmmss-fff.png —— 按时间排序即按采集顺序。
+        /// </summary>
+        public static string SaveCollectImage(byte[] png, out string error)
+        {
+            error = "";
+            if (png == null || png.Length == 0) { error = "没有图片数据"; return ""; }
+            try
+            {
+                Directory.CreateDirectory(CollectDir);
+                string name = "raw-"
+                            + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture)
+                            + ".png";
+                string path = Path.Combine(CollectDir, name);
+                File.WriteAllBytes(path, png);
+                PruneCollect(KeepNewestCollect);
+                return name;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;   // 采集失败不影响主流程，只在日志里留一笔
+                return "";
+            }
+        }
+
+        /// <summary>只清自己这个目录里、以 raw- 开头的 png，别的一概不碰。</summary>
+        public static int PruneCollect(int keepNewest)
+        {
+            try
+            {
+                if (keepNewest < 100) return 0;
+                if (!Directory.Exists(CollectDir)) return 0;
+                string[] files = Directory.GetFiles(CollectDir, "raw-*.png");
+                if (files.Length <= keepNewest) return files.Length;
+
+                List<string> list = new List<string>(files);
+                list.Sort(delegate(string a, string b)
+                {
+                    return string.CompareOrdinal(Path.GetFileName(b), Path.GetFileName(a));
+                });
+                for (int i = keepNewest; i < list.Count; i++)
+                {
+                    try
+                    {
+                        if (string.Equals(Path.GetDirectoryName(list[i]), CollectDir,
+                                          StringComparison.OrdinalIgnoreCase))
+                            File.Delete(list[i]);
+                    }
+                    catch { }
+                }
+                return keepNewest;
+            }
+            catch { return 0; }
+        }
+
+        public static int CountCollect()
+        {
+            try
+            {
+                if (!Directory.Exists(CollectDir)) return 0;
+                return Directory.GetFiles(CollectDir, "raw-*.png").Length;
             }
             catch { return 0; }
         }
