@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
@@ -1618,11 +1618,11 @@ namespace CampusNetHelper
                 _captchaTyped = v;
 
                 if (CaptchaAssist.IsValidCaptchaText(v))
-                    SetCaptchaHint("已填 4 位。登录成功后会把它记成一条样本。");
+                    SetCaptchaHint("已填好。登录成功后会把它记成一条样本。");
                 else if (v.Length == 0)
                     SetCaptchaHint("看不清就点「换一张」。");
                 else
-                    SetCaptchaHint("已填 " + v.Length + " / 4 位。");
+                    SetCaptchaHint("已填 " + v.Length + " 个字符。");
             }
             catch { }
         }

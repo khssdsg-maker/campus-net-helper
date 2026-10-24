@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -383,16 +383,50 @@ namespace CampusNetHelper
         }
 
         /// <summary>
-        /// 像不像一个验证码：正好 4 位、且都是字母或数字。
+        /// 像不像一个验证码答案。
         ///
-        /// 为什么要卡这么死：这是"这条样本要不要存"的闸门。
-        /// 用户可能只敲了 2 位就去点登录、或者在框里粘了别的东西 ——
-        /// 那时候存下来的"标签"是错的，而错的标签比没有样本更糟（会把模板带歪）。
+        /// ⚠️⚠️ 2026-10-18 大改：学校把验证码从「4 位字符」换成了「口算题」。
+        ///   旧实现是「必须正好 4 位、且都是字母数字」，于是新答案
+        ///   `7` / `13` / `81` **全部被判为非法** ——
+        ///   识别结果会被程序自己拦掉，「自动填写」「自动登录」双双失效。
+        ///   这是那种"不报错、只是永远不生效"的 bug，最阴。
+        ///
+        /// 现在同时接受两种题型：
+        ///   · 旧式字符验证码：4 位字母/数字（如 `A7X2`）
+        ///   · 新式口算题答案：1~4 位纯数字（如 `7`、`13`、`81`），**允许负号**
+        ///     （页面自己的前端校验就是 /^-?\d+$/，说明负数题是可能出现的）
+        ///
+        /// ⚠️ 为什么仍然要卡长度上限：这是"这条样本要不要存"的闸门。
+        ///    用户可能只敲了 1 位就去点登录、或者往框里粘了别的东西 ——
+        ///    那时候存下来的"标签"是错的，而**错标签比没有样本更糟**（会把模板带歪）。
+        ///    口算答案实测最大约 2 位（9×9=81），留到 4 位足够宽松又不至于放进垃圾。
         /// </summary>
         public static bool IsValidCaptchaText(string s)
         {
             if (s == null) return false;
             string t = s.Trim();
+            if (t.Length == 0 || t.Length > 4) return false;
+
+            // ① 新式口算答案：可带一个负号 + 1~3 位数字（总长仍 <= 4）
+            if (t[0] == '-' || t[0] == '+')
+            {
+                if (t.Length < 2) return false;
+                for (int i = 1; i < t.Length; i++)
+                {
+                    if (t[i] < '0' || t[i] > '9') return false;
+                }
+                return true;
+            }
+
+            // ② 纯数字（口算答案最常见）：1~4 位都合法
+            bool allDigit = true;
+            for (int i = 0; i < t.Length; i++)
+            {
+                if (t[i] < '0' || t[i] > '9') { allDigit = false; break; }
+            }
+            if (allDigit) return true;
+
+            // ③ 旧式字符验证码：正好 4 位字母数字
             if (t.Length != 4) return false;
             for (int i = 0; i < 4; i++)
             {

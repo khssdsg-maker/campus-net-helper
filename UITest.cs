@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Text;
 using System.Windows;
@@ -1848,18 +1848,23 @@ namespace CampusNetHelper
                     W("  诊断·取图脚本返回 = " + wa.RawExtractForTest());
                 }
 
-                // 用户填值那一路：页面里塞值 → 我们得读得到，并且认出"填满了"
+                // 用户填值那一路：页面里塞值 → 我们得读得到，并且认出"填好了"
+                // ⚠️ 2026-10-18：学校换成口算题后，"填满"的判据从「正好 4 位」
+                //    改成了「IsValidCaptchaText 认可」。AB12 仍是合法的旧式 4 位字符，
+                //    所以这里应当提示"已填好"。
                 bool typedOk = wa.TypeCaptchaForTest("AB12");
                 string hint = wa.CaptchaHintForTest();
                 W("模拟填入 AB12 → 调用成功 = " + typedOk + "，界面提示 = \"" + hint
-                    + "\"（期望含「已填 4 位」）");
-                bool hintOk = hint.IndexOf("已填 4 位", StringComparison.Ordinal) >= 0;
+                    + "\"（期望含「已填好」）");
+                bool hintOk = hint.IndexOf("已填好", StringComparison.Ordinal) >= 0;
 
-                // 填不满 4 位时不该被当成"可以记样本"
+                // 没填够时不该被当成"可以记样本"
+                // ⚠️ AB 只有 2 位、且不是纯数字（口算答案才允许 1~3 位），
+                //    所以按新判据它**不合法** -> 提示"已填 2 个字符"而不是"已填好"。
                 wa.TypeCaptchaForTest("AB");
                 string hint2 = wa.CaptchaHintForTest();
-                W("只填 2 位 → 提示 = \"" + hint2 + "\"（期望「2 / 4」而不是「已填 4 位」）");
-                bool hint2Ok = hint2.IndexOf("2 / 4", StringComparison.Ordinal) >= 0;
+                W("只填 2 位（AB，非法）→ 提示 = \"" + hint2 + "\"（期望「已填 2 个字符」而不是「已填好」）");
+                bool hint2Ok = hint2.IndexOf("已填 2 个字符", StringComparison.Ordinal) >= 0;
 
                 // ---- 「换一张」：必须真的换成服务端新给的那张，且已填的值要清掉 ----
                 wa.RefreshCaptchaForTest();

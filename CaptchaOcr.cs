@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -334,11 +334,26 @@ namespace CampusNetHelper
         /// <summary>
         /// 识别一张验证码图。传入的位图最好是门户的**原始 80×24**；
         /// 尺寸不符会先重采样到 80×24（模板是按那个尺寸渲染的）。
+        ///
+        /// ⚠️⚠️ 2026-10-18：学校把验证码换成了**口算题**（200×60，`a ○ b = ?`）。
+        ///   本引擎的模型是「80×24 图上 4 个等间距槽位、每槽一个字符」，
+        ///   对多字符算式**根本不成立** —— 强行跑只会输出 4 个乱猜的字母数字，
+        ///   然后拿去提交，白送学校端一次登录失败。
+        ///   所以这里先判题型：不是已知的 4 位字符型，就**明确拒绝**（Error 非空），
+        ///   让上层按"认不出"处理（换一张 / 交给人工），绝不硬猜。
         /// </summary>
         public static Result Recognize(Bitmap src)
         {
             Result res = new Result();
             if (src == null) { res.Error = "没有图片"; return res; }
+
+            // ⚠️ 题型闸门必须放在**加载模板之前**：口算题连模板都不该用。
+            if (src.Width != RefWidth || src.Height != RefHeight)
+            {
+                res.Error = "题型不认识：这张图是 " + src.Width + "×" + src.Height
+                    + "（本引擎只认 " + RefWidth + "×" + RefHeight + " 的 4 位字符验证码）";
+                return res;
+            }
 
             Load();
             if (_charIdx.Length == 0) { res.Error = "模板库为空"; return res; }
