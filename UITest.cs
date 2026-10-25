@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Text;
 using System.Windows;
@@ -74,6 +74,7 @@ namespace CampusNetHelper
                 TestSaveLoginAndIdentityHints();
                 TestHintShownOnRealPage();
                 TestCaptchaOcr();
+                TestCaptchaArith();
 
                 W("================ 界面自测 结束 ================");
             }
@@ -1597,11 +1598,101 @@ namespace CampusNetHelper
         ///   ③ 用户样本目录 captcha-samples —— 他平时登录时程序自己攒的
         /// 一个都没有就**跳过**（不算失败）—— 不能因为没样本就让正常自测变红。
         /// </summary>
+        /// <summary>
+        /// 口算验证码识别（2026-10-26 上线的 CTC 模型 C# 推理）。
+        /// 三层防线：
+        ///   ① ParseExpr 纯函数（手写解析，错了就是移植手误，不用猜）
+        ///   ② 黄金样本：4 张第三批真图（2 张全票正确、1 张无多数、1 张负数 -5），
+        ///      期望值由量化模型算出 —— 这是「C# 前向 == Python 前向」的对照测试
+        ///   ③ 尺寸闸门：80×24 的图必须被拒绝（返回 false），不许口算引擎碰老题型
+        /// 顺带量用时（>3 秒/张 = 性能回归，会卡 UI，必须回头优化）。
+        /// </summary>
+        private static void TestCaptchaArith()
+        {
+            W("");
+            W("---- 用例：口算验证码识别（CTC 推理）----");
+            try
+            {
+                // ---- ① 算式解析 ----
+                int ans;
+                bool p1 = CaptchaArith.ParseExpr("12+7=?", out ans) && ans == 19;
+                bool p2 = CaptchaArith.ParseExpr("3-8=?", out ans) && ans == -5;
+                bool p3 = CaptchaArith.ParseExpr("32/4=?", out ans) && ans == 8;
+                bool p4 = CaptchaArith.ParseExpr("23*5=?", out ans) && ans == 115;
+                int dummy;
+                bool b1 = !CaptchaArith.ParseExpr("2/3=?", out dummy);       // 不整除
+                bool b2 = !CaptchaArith.ParseExpr("5/0=?", out dummy);       // 除 0
+                bool b3 = !CaptchaArith.ParseExpr("123+4=?", out dummy);     // 三位操作数
+                bool b4 = !CaptchaArith.ParseExpr("1+2+3", out dummy);       // 尾巴多余
+                bool b5 = !CaptchaArith.ParseExpr("", out dummy);            // 空串
+                bool b6 = CaptchaArith.ParseExpr("12+70=?", out ans) && ans == 82; // 两位操作数
+                W("ParseExpr：合法 " + (p1 && p2 && p3 && p4 && b6) + "，非法全拦 "
+                    + (b1 && b2 && b3 && b4 && b5));
+                if (!(p1 && p2 && p3 && p4 && b6 && b1 && b2 && b3 && b4 && b5))
+                {
+                    W("!! 算式解析与 Python parse_pred 不同构 —— 移植时手误");
+                    W("结果：失败 —— ParseExpr 行为不一致");
+                    return;
+                }
+
+                // ---- ② 黄金样本 ----
+                string[] exp = CaptchaArithGoldens.Expect;
+                double maxMs = 0;
+                for (int i = 0; i < CaptchaArithGoldens.Pngs.Length; i++)
+                {
+                    byte[] png = Convert.FromBase64String(CaptchaArithGoldens.Pngs[i]);
+                    CaptchaArith.ArithResult r;
+                    bool isArith = CaptchaArith.TryRecognizePng(png, out r);
+                    if (r.ElapsedMs > maxMs) maxMs = r.ElapsedMs;
+                    W("黄金" + (i + 1) + "：期望=\"" + exp[i] + "\" 实际=\"" + r.Answer
+                        + "\" 一致=" + (r.Agree * 5).ToString("0") + "/5 用时="
+                        + r.ElapsedMs.ToString("0") + "ms");
+                    if (!isArith || r.Error.Length > 0 || r.Answer != exp[i]
+                        || (exp[i].Length > 0 && r.Agree < CaptchaArith.MinAgree))
+                    {
+                        W("!! 黄金样本对不上 —— C# 前向与 Python 侧出现分歧（视角："
+                            + string.Join(" | ", r.Views) + "）");
+                        W("结果：失败 —— 黄金" + (i + 1) + " 期望 " + exp[i] + " 实际 " + r.Answer);
+                        return;
+                    }
+                }
+
+                // ---- ③ 尺寸闸门：老题型（80×24）必须被拒 ----
+                using (System.Drawing.Bitmap old = new System.Drawing.Bitmap(80, 24))
+                {
+                    System.IO.MemoryStream msOld = new System.IO.MemoryStream();
+                    old.Save(msOld, System.Drawing.Imaging.ImageFormat.Png);
+                    CaptchaArith.ArithResult or2;
+                    bool wronglyArith = CaptchaArith.TryRecognizePng(msOld.ToArray(), out or2);
+                    if (wronglyArith)
+                    {
+                        W("!! 80×24 的图不该进口算引擎（题型分派坏了，老引擎会被架空）");
+                        W("结果：失败 —— 题型分派");
+                        return;
+                    }
+                    W("尺寸闸门 OK：80×24 不进口算引擎");
+                }
+
+                if (maxMs > 3000)
+                {
+                    W("!! 单张识别 " + maxMs.ToString("0") + "ms —— 超过 3 秒会卡界面，必须优化");
+                    W("结果：失败 —— 性能回归");
+                    return;
+                }
+                W("用时最长一张 " + maxMs.ToString("0") + "ms（阈值 3000ms）");
+                W("结果：通过");
+            }
+            catch (Exception ex)
+            {
+                W("!! 用例异常: " + ex.Message);
+                W("结果：失败 —— 异常");
+            }
+        }
+
         private static void TestCaptchaOcr()
         {
             W("");
             W("---- 用例：验证码识别（C9 第二阶段）----");
-
             int n = CaptchaOcr.TemplateCount;
             W("模板库条数 = " + n + "（期望 1152）");
             if (n != 1152)

@@ -1833,13 +1833,20 @@ namespace CampusNetHelper
 
                 if (fill.Length == 0)
                 {
-                    SetCaptchaHint(_lastOcrResult != null
-                        ? CaptchaOcr.DescribeForUser(_lastOcrResult)
-                        : "识别不可用，请手动填写。");
+                    SetCaptchaHint(_lastArith != null
+                        ? "这道口算题没认出来（5 个视角都没算出算式）—— 自己心算一下吧。"
+                        : (_lastOcrResult != null
+                            ? CaptchaOcr.DescribeForUser(_lastOcrResult)
+                            : "识别不可用，请手动填写。"));
 
                     // 日志要把"没切出字符"和"认出来但没把握"分开说 ——
                     // 旧版一律写"置信度不足"，害得排查的人（就是我）往错的方向找。
-                    if (_lastOcrResult != null)
+                    if (_lastArith != null)
+                    {
+                        Log.Info("口算识别：未填入 —— 5 个视角都没算出算式（视角="
+                                 + string.Join(" | ", _lastArith.Views) + "）");
+                    }
+                    else if (_lastOcrResult != null)
                     {
                         int unread = CaptchaOcr.UnreadableCount(_lastOcrResult);
                         Log.Info("验证码识别：未填入 —— "
@@ -1861,10 +1868,23 @@ namespace CampusNetHelper
 
                 // 让"用户填了什么"的监听立刻刷新一次，免得提示语自相矛盾
                 PollCaptchaTyped();
-                SetCaptchaHint(CaptchaOcr.DescribeForUser(_lastOcrResult));
-                Log.Info("验证码识别：已填入候选 " + fill
-                         + "（达标 " + _lastOcrResult.AcceptedCount + "/4，最小 margin="
-                         + _lastOcrResult.MinMargin.ToString("0.###") + "）");
+                if (_lastArith != null)
+                {
+                    SetCaptchaHint("口算认出来了：答案 " + fill + "（5 个视角一致 "
+                                   + (int)Math.Round(_lastArith.Agree * 5) + " 个）"
+                                   + (_lastArith.Agree < CaptchaArith.MinAgree
+                                       ? " —— 把握不太够，建议核对一下再登录" : ""));
+                    Log.Info("口算识别：已填入答案 " + fill
+                             + "（一致 " + (int)Math.Round(_lastArith.Agree * 5)
+                             + "/5，用时 " + _lastArith.ElapsedMs.ToString("0") + "ms）");
+                }
+                else
+                {
+                    SetCaptchaHint(CaptchaOcr.DescribeForUser(_lastOcrResult));
+                    Log.Info("验证码识别：已填入候选 " + fill
+                             + "（达标 " + _lastOcrResult.AcceptedCount + "/4，最小 margin="
+                             + _lastOcrResult.MinMargin.ToString("0.###") + "）");
+                }
             }
             catch (Exception ex)
             {
@@ -1877,6 +1897,13 @@ namespace CampusNetHelper
         private CaptchaOcr.Result _lastOcrResult;
 
         /// <summary>
+        /// 最近一次口算识别的结果（200×60 题型才有值；与 _lastOcrResult 互斥）。
+        /// 2026-10-26：CTC 模型上线，口算题有了专用引擎 —— 信心判据、提示语都按类型分开，
+        /// 两套判据混在一个字段里是本项目踩过的头号坑（MinMargin 语义错位那次）。
+        /// </summary>
+        private CaptchaArith.ArithResult _lastArith;
+
+        /// <summary>
         /// 识别当前这张验证码图，返回"该填进去的 4 位"（认不出返回空串）。
         ///
         /// ⚠️ 抽出来是给两条路径共用的（「自动填写」按钮 + 全自动登录）。
@@ -1887,7 +1914,32 @@ namespace CampusNetHelper
         private string RecognizeCaptchaCandidate()
         {
             _lastOcrResult = null;
+            _lastArith = null;
             if (_captchaPng == null || _captchaPng.Length == 0) return "";
+
+            // 口算题（200×60）走专用引擎（CaptchaArith，2026-10-26 上线）；
+            // 其余尺寸走老的 4 位字符引擎。CaptchaOcr 的题型闸门仍兜底拦异常尺寸。
+            CaptchaArith.ArithResult ar;
+            if (CaptchaArith.TryRecognizePng(_captchaPng, out ar))
+            {
+                _lastArith = ar;
+                if (ar.Error.Length > 0)
+                {
+                    Log.Warn("口算识别失败: " + ar.Error);
+                    return "";
+                }
+                if (ar.Answer.Length == 0)
+                {
+                    // 一个视角都没算出合法算式（5 视角串：记下来，排查全靠它）
+                    Log.Info("口算识别：5 个视角都没算出算式（视角="
+                             + string.Join(" | ", ar.Views) + "）");
+                    return "";
+                }
+                Log.Info("口算识别：答案 " + ar.Answer + "（一致 "
+                         + (int)Math.Round(ar.Agree * 5) + "/5，用时 "
+                         + ar.ElapsedMs.ToString("0") + "ms）");
+                return ar.Answer;
+            }
 
             try
             {
@@ -2054,8 +2106,17 @@ namespace CampusNetHelper
             //      → 一次就成 +23.3 个百分点；学校端失败减少 78%；平均换图 2.19→2.27 张
             //        （只多 0.08 张，因为换图快而提交失败要重来）。
             //    详细数据与脚本：验证码质检目录，以及交接文档 2026-10-15 那一节。
-            if (_lastOcrResult != null
+            // 口算题（2026-10-26）：判据换成 TTA 投票一致率 —— 单视角 softmax 已实测
+            // 彻底饱和（0.5~0.9 四个门槛数字完全相同），没有区分度；
+            // "5 个平移视角至少 4 个算出同一答案"才是有效置信。
+            // 第三方验证批实测：agree>=0.8 → 提交精度 88.8% @ 71% 覆盖。
+            bool lowConfidence = false;
+            if (_lastArith != null)
+                lowConfidence = _lastArith.Agree < CaptchaArith.MinAgree;
+            else if (_lastOcrResult != null
                 && _lastOcrResult.AcceptedCount < AutoAuthRequiredAcceptedSlots)
+                lowConfidence = true;
+            if (lowConfidence)
             {
                 _autoAuthRefreshCount++;
                 if (_autoAuthRefreshCount > AutoAuthMaxRefresh)
@@ -2066,11 +2127,21 @@ namespace CampusNetHelper
                         + "请手动填一下验证码，再点页面上的「登录」。");
                     return true;
                 }
-                Log.Info("自动登录：这次识别信心不足（四位里只有 "
-                         + _lastOcrResult.AcceptedCount + "/4 位过了闸，最弱一位 margin="
-                         + _lastOcrResult.WeakestMargin.ToString("0.###")
-                         + "）—— 不提交，换一张再试（提交失败学校端要记一次，换图免费）");
-                SetStatus("这张验证码没把握，换一张再试…");
+                if (_lastArith != null)
+                {
+                    Log.Info("自动登录：口算答案把握不够（5 个视角只有 "
+                             + (int)Math.Round(_lastArith.Agree * 5)
+                             + " 个一致）—— 不提交，换一张再试（提交失败学校端要记一次，换图免费）");
+                    SetStatus("这道口算题没把握，换一张再算…");
+                }
+                else
+                {
+                    Log.Info("自动登录：这次识别信心不足（四位里只有 "
+                             + _lastOcrResult.AcceptedCount + "/4 位过了闸，最弱一位 margin="
+                             + _lastOcrResult.WeakestMargin.ToString("0.###")
+                             + "）—— 不提交，换一张再试（提交失败学校端要记一次，换图免费）");
+                    SetStatus("这张验证码没把握，换一张再试…");
+                }
                 SetCaptchaHint("没把握，换一张重试…");
                 _autoAuthWaitNext = true;
                 OnCaptchaRefresh();
