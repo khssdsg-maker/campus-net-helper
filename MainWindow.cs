@@ -553,7 +553,16 @@ namespace CampusNetHelper
             content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 4 质量卡
             content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 5 下半部分
 
-            _titleBarArea = new Border { Padding = new Thickness(20, 16, 20, 10) };
+            // ⚠️ Background 必须给（Transparent 也行）：没设 Background 的 Border 在**空白处
+            //    不参与鼠标命中**（WPF 的命中测试只认"有底的元素"），于是拖动只对按在
+            //    标题文字上的那一小块生效，四周内边距和空隙全部落空 —— 2026-10-26
+            //    用户反馈"拖动栏范围太小、上方空间都拖不动"的根因就是它。
+            //    给了透明底之后，顶栏整条（含上方内边距、标题与按钮之间的空隙）都能拖。
+            _titleBarArea = new Border
+            {
+                Background = System.Windows.Media.Brushes.Transparent,
+                Padding = new Thickness(20, 16, 20, 10)
+            };
             _titleBarArea.Child = BuildTopBar();
             // 顶栏空白处按住即可拖动窗口（替代被去掉的系统标题栏）
             _titleBarArea.MouseLeftButtonDown += TitleBar_MouseLeftButtonDown;
