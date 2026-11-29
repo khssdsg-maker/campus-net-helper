@@ -66,7 +66,10 @@ namespace CampusNetHelper
         // ---------- 账号侧栏 ----------
         internal ComboBox cmbAccount;
         internal Button btnManageAccounts;
-        internal StackPanel quickSwitchPanel;
+        internal StackPanel quickSwitchPanel = null;
+        internal TextBlock lblCurrentMode;
+        internal TextBlock lblCurrentModeDesc;
+        internal Button btnSwitchMode;
 
         // ---------- 历史 ----------
         internal StackPanel historyPanel;
@@ -105,6 +108,8 @@ namespace CampusNetHelper
         private Border _glassRoot;
         /// <summary>首次使用引导条。没有账号时显示，配过账号后自己消失。见 UpdateFirstRunTip。</summary>
         private Border _firstRunTip;
+        private TextBlock _firstRunStep1;
+        private TextBlock _firstRunStep2;
         private readonly List<Border> _glassCards = new List<Border>();
         private readonly List<TextBlock> _primaryTexts = new List<TextBlock>();
         private readonly List<TextBlock> _mutedTexts = new List<TextBlock>();
@@ -116,7 +121,7 @@ namespace CampusNetHelper
 
         internal const string FontUi = "Microsoft YaHei UI, Microsoft YaHei, Segoe UI";
         internal const string FontMono = "Consolas, Microsoft YaHei UI";
-        internal const string VersionText = "2.5.0";
+        internal const string VersionText = "2.5.1";
 
         /// <summary>
         /// 这一份 exe 是不是「测试版」。缓存三态：-1 未判、0 正式版、1 测试版。
@@ -489,10 +494,10 @@ namespace CampusNetHelper
         private void BuildUi()
         {
             Title = AppDisplayName();
-            Width = 920;
-            Height = 810;
-            MinWidth = 860;
-            MinHeight = 740;
+            Width = 860;
+            Height = 700;
+            MinWidth = 780;
+            MinHeight = 620;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             Background = new SolidColorBrush(Theme.WindowBg);
             FontFamily = new FontFamily(FontUi);
@@ -691,30 +696,26 @@ namespace CampusNetHelper
             _primaryTexts.Add(title);
             sp.Children.Add(title);
 
-            // ⚠️ 方位词必须准 —— 第一版写的"点右上角「管理账号」"是错的：
-            //    右上角是「网络体检」「设置」，而「管理账号」在**右边那一栏的账号卡片里**。
-            //    新手照着"右上角"去找根本找不到，这条提示就白写了。
-            //    （说明书里用的也是"点右边「管理账号」"，两处保持一致。）
-            var l1 = new TextBlock
+            _firstRunStep1 = new TextBlock
             {
-                Text = "① 点右边「管理账号」→ 从下拉框选你的宽带连接 → 点「导入」→「保存」",
+                Text = "① 点右边「管理账号」填写账号与密码并保存",
                 FontSize = 12,
                 Foreground = new SolidColorBrush(Theme.TextMuted),
                 TextWrapping = TextWrapping.Wrap
             };
-            _mutedTexts.Add(l1);
-            sp.Children.Add(l1);
+            _mutedTexts.Add(_firstRunStep1);
+            sp.Children.Add(_firstRunStep1);
 
-            var l2 = new TextBlock
+            _firstRunStep2 = new TextBlock
             {
-                Text = "② 回到主界面，点「立即连接」。以后双击打开、点一下就上网。",
+                Text = "② 回到主界面点上方「立即连接」或「一键认证」，以后打开点一下就能上网。",
                 FontSize = 12,
                 Foreground = new SolidColorBrush(Theme.TextMuted),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 3, 0, 0)
             };
-            _mutedTexts.Add(l2);
-            sp.Children.Add(l2);
+            _mutedTexts.Add(_firstRunStep2);
+            sp.Children.Add(_firstRunStep2);
 
             var l3 = new TextBlock
             {
@@ -1018,19 +1019,17 @@ namespace CampusNetHelper
         {
             var grid = new UniformGrid
             {
-                Columns = 4,
+                Columns = 3,
                 Margin = new Thickness(20, 12, 20, 0)
             };
 
             valIp = new TextBlock();
             valGateway = new TextBlock();
             valDns = new TextBlock();
-            valSpeed = new TextBlock();
 
             grid.Children.Add(MakeParamCard("本机 IP", valIp, Theme.Accent));
             grid.Children.Add(MakeParamCard("默认网关", valGateway, Theme.Accent));
             grid.Children.Add(MakeParamCard("DNS 服务器", valDns, Theme.Accent));
-            grid.Children.Add(MakeParamCard("实时速率", valSpeed, Theme.Ok));
 
             return grid;
         }
@@ -1150,6 +1149,19 @@ namespace CampusNetHelper
                 FontFamily = new FontFamily(FontMono)
             };
             head.Children.Add(lblSpeedUp);
+
+            // 把总速率合并到实时网速卡片标题栏，不再单独占用一张参数卡片
+            valSpeed = new TextBlock
+            {
+                Text = "0 B/s",
+                FontSize = 11,
+                Foreground = new SolidColorBrush(Theme.TextMuted),
+                Margin = new Thickness(14, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                FontFamily = new FontFamily(FontMono)
+            };
+            _mutedTexts.Add(valSpeed);
+            head.Children.Add(valSpeed);
             grid.Children.Add(head);
 
             speedCanvas = new Canvas
@@ -1423,28 +1435,28 @@ namespace CampusNetHelper
 
             stack.Children.Add(MakeDivider());
 
-            stack.Children.Add(MakeLabel("快捷切换"));
-            quickSwitchPanel = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
-            stack.Children.Add(quickSwitchPanel);
+            stack.Children.Add(MakeLabel("当前连接方式"));
 
-            stack.Children.Add(MakeDivider());
+            lblCurrentMode = new TextBlock
+            {
+                Text = "系统宽带拨号",
+                FontSize = 13,
+                FontWeight = FontWeights.Medium,
+                Foreground = new SolidColorBrush(Theme.TextPrimary),
+                Margin = new Thickness(0, 6, 0, 0)
+            };
+            _primaryTexts.Add(lblCurrentMode);
+            stack.Children.Add(lblCurrentMode);
 
-            stack.Children.Add(MakeLabel("校园网认证"));
+            lblCurrentModeDesc = MakeHint("使用系统宽带连接拨号上网，支持开机静默连接与断开重连。");
+            lblCurrentModeDesc.Margin = new Thickness(0, 4, 0, 0);
+            stack.Children.Add(lblCurrentModeDesc);
 
-            // 这张卡片现在只做一件事：网页认证登录。
-            //
-            // 原来这里放的是"本校专属"的几个入口（校徽 + 校名、学校官网、校园网自助服务）。
-            // 为了让整个项目保持**通用**、也为了公开仓库里不出现任何本校信息，已经全部移除。
-            // 学校相关的默认值统一放在 SiteConfig.cs 里（已被 .gitignore 排除，不进公开仓库）。
-            var btnAuth = MakeGhostButton("网页认证登录", delegate() { OpenWebAuthWindow(); });
-            btnAuth.HorizontalAlignment = HorizontalAlignment.Stretch;
-            btnAuth.Margin = new Thickness(0, 8, 0, 0);
-            btnAuth.FontSize = 11;
-            stack.Children.Add(btnAuth);
-
-            var authHint = MakeHint("学校用网页认证的，在这里填认证网址，程序会自动填账号密码并提交。");
-            authHint.Margin = new Thickness(0, 8, 0, 0);
-            stack.Children.Add(authHint);
+            btnSwitchMode = MakeGhostButton("切换连接方式 / 设置", delegate() { OpenSettingsWindow(); });
+            btnSwitchMode.HorizontalAlignment = HorizontalAlignment.Stretch;
+            btnSwitchMode.Margin = new Thickness(0, 10, 0, 0);
+            btnSwitchMode.FontSize = 11;
+            stack.Children.Add(btnSwitchMode);
 
             card.Child = stack;
             return card;
@@ -1497,9 +1509,11 @@ namespace CampusNetHelper
 
             // 顶栏按钮
             StyleGhost(btnOpenHealth);
+            StyleGhost(btnOpenWeekly);
             StyleGhost(btnOpenSettings);
             StyleGhost(btnDisconnect);
             StyleGhost(btnManageAccounts);
+            StyleGhost(btnSwitchMode);
             StyleGhost(btnSpeedTest);
 
             // 曲线颜色

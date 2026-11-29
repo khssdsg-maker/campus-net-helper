@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
@@ -49,6 +49,13 @@ namespace CampusNetHelper
         private RadioButton rbPortalAuto;
         private RadioButton rbPortalKeep;
 
+        // 4 个标签页容器与导航按钮
+        private readonly System.Collections.Generic.List<Button> _tabButtons =
+            new System.Collections.Generic.List<Button>();
+        private readonly System.Collections.Generic.List<UIElement> _tabPages =
+            new System.Collections.Generic.List<UIElement>();
+        private int _activeTab = 0;
+
         /// <summary>
         /// 装载配置期间置 true —— 这期间控件的赋值会触发变更事件，
         /// 不挡住的话会在窗口刚打开时反写一遍配置（还可能弹校验失败的框）。
@@ -66,13 +73,10 @@ namespace CampusNetHelper
             owner = ownerWindow;
 
             Title = "设置";
-            // ⚠️ 这里的宽度和 MinWidth 是"文字不被挤断"的下限：
-            //    认证方式那两条说明是最长的一行，540 是量着它定的。
-            //    MinWidth 也照着给，别让用户把窗口拉窄到文字折成一条一条。
-            Width = 560;
-            Height = 640;
+            Width = 580;
+            Height = 590;
             MinWidth = 540;
-            MinHeight = 520;
+            MinHeight = 480;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
             Background = new SolidColorBrush(Theme.WindowBg);
             FontFamily = new FontFamily(MainWindow.FontUi);
@@ -82,51 +86,120 @@ namespace CampusNetHelper
             LoadFromOwner();
             HookAutoSave();          // 改动即存 —— 不用再滚到底找「保存」
             RefreshAutostartState();
+            SwitchTab(0);
+
+            Closing += delegate(object s, System.ComponentModel.CancelEventArgs e)
+            {
+                if (_autoSaveTimer != null && _autoSaveTimer.IsEnabled)
+                {
+                    _autoSaveTimer.Stop();
+                    AutoSaveNow();
+                }
+            };
         }
 
         private void BuildUi()
         {
+            var root = new Grid { Margin = new Thickness(18, 14, 18, 16) };
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 0 自动保存提示
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 1 标签导航条
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });  // 2 内容区
+
+            lblAutoSaveHint = new TextBlock
+            {
+                Text = "改动会自动保存，改完直接关闭窗口即可。",
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Theme.Accent),
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            Grid.SetRow(lblAutoSaveHint, 0);
+            root.Children.Add(lblAutoSaveHint);
+
+            var navBar = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            string[] tabTitles = new string[] { "连接方式", "自动与定时", "启动与外观", "关于与更新" };
+            for (int i = 0; i < tabTitles.Length; i++)
+            {
+                int idx = i;
+                var tb = MainWindow.MakeGhostButton(tabTitles[i], delegate() { SwitchTab(idx); });
+                tb.FontSize = 12;
+                tb.Padding = new Thickness(14, 6, 14, 6);
+                if (i > 0) tb.Margin = new Thickness(8, 0, 0, 0);
+                _tabButtons.Add(tb);
+                navBar.Children.Add(tb);
+            }
+            Grid.SetRow(navBar, 1);
+            root.Children.Add(navBar);
+
+            var contentHost = new Grid();
+            contentHost.Children.Add(BuildTabConnection());
+            contentHost.Children.Add(BuildTabAutomation());
+            contentHost.Children.Add(BuildTabStartupAndTheme());
+            contentHost.Children.Add(BuildTabAbout());
+            Grid.SetRow(contentHost, 2);
+            root.Children.Add(contentHost);
+
+            Content = root;
+        }
+
+        private void SwitchTab(int index)
+        {
+            _activeTab = index;
+            for (int i = 0; i < _tabPages.Count; i++)
+            {
+                _tabPages[i].Visibility = (i == index) ? Visibility.Visible : Visibility.Collapsed;
+            }
+            for (int i = 0; i < _tabButtons.Count; i++)
+            {
+                Button b = _tabButtons[i];
+                bool active = (i == index);
+                b.Background = new SolidColorBrush(active ? Theme.Accent : Theme.GlassCard);
+                b.Foreground = new SolidColorBrush(active ? Theme.OnAccent : Theme.TextPrimary);
+                b.BorderBrush = new SolidColorBrush(active ? Theme.Accent : Theme.GlassBorder);
+            }
+        }
+
+        private ScrollViewer WrapTabScroll(StackPanel stack)
+        {
             var scroll = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Visibility = Visibility.Collapsed
             };
-            var stack = new StackPanel { Margin = new Thickness(20) };
             scroll.Content = stack;
+            _tabPages.Add(scroll);
+            return scroll;
+        }
 
-            // ---------- 顶部：自动保存提示条 ----------
-            lblAutoSaveHint = new TextBlock
-            {
-                Text = "本页设置会自动保存，改完即可关闭。",
-                FontSize = 12,
-                Foreground = new SolidColorBrush(Theme.Accent),
-                Margin = new Thickness(0, 0, 0, 6)
-            };
-            stack.Children.Add(lblAutoSaveHint);
-
-            // ---------- 认证方式（最上面，最关键的一个选择） ----------
-            stack.Children.Add(SectionTitle("认证方式"));
-
-            var authCard = new Border
+        private static Border MakeSettingCard(UIElement child)
+        {
+            return new Border
             {
                 Background = new SolidColorBrush(Theme.GlassCard),
-                BorderBrush = new SolidColorBrush(Theme.Accent),
+                BorderBrush = new SolidColorBrush(Theme.GlassBorder),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
+                CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(14, 12, 14, 14),
-                Margin = new Thickness(0, 10, 0, 0)
+                Margin = new Thickness(0, 0, 0, 12),
+                Child = child
             };
+        }
+
+        private UIElement BuildTabConnection()
+        {
+            var stack = new StackPanel();
             var authPanel = new StackPanel();
-            authCard.Child = authPanel;
-            stack.Children.Add(authCard);
 
             rbDial = new RadioButton
             {
                 Content = "系统拨号（宽带连接）",
                 GroupName = "AuthMode",
                 Foreground = new SolidColorBrush(Theme.TextPrimary),
-                FontSize = 13,
-                Margin = new Thickness(0, 0, 0, 0)
+                FontSize = 13
             };
             rbDial.Checked += delegate(object s, RoutedEventArgs e) { OnAuthModeChanged(); };
             authPanel.Children.Add(rbDial);
@@ -138,28 +211,27 @@ namespace CampusNetHelper
                 GroupName = "AuthMode",
                 Foreground = new SolidColorBrush(Theme.TextPrimary),
                 FontSize = 13,
-                Margin = new Thickness(0, 12, 0, 0)
+                Margin = new Thickness(0, 14, 0, 0)
             };
             rbPortal.Checked += delegate(object s, RoutedEventArgs e) { OnAuthModeChanged(); };
             authPanel.Children.Add(rbPortal);
-            authPanel.Children.Add(HintLine("登录网页里要填图形验证码。程序会自己认、自己填、自己点「登录」，"
-                + "认不准时自动换一张重试（最多 3 次）；都没过才需要你接手核对一下。"));
+            authPanel.Children.Add(HintLine("打开学校认证网页自动填表，认验证码并提交；拔插网线后也会自动刷新认证页。"));
 
-            // 网页认证模式下的开机行为（只在选了网页认证时显示）
+            // 网页认证专属设置（原来散在顶部和底部的关于区，现在全部集中收在这里）
             panelPortalOpts = new StackPanel { Margin = new Thickness(20, 12, 0, 0) };
 
-            // 2026-10-13 海辰要求：开机它自己把网页登录跑完，并且**给一个开关**。
-            chkPortalAutoConnect = MakeCheck("开机自动连接（开机后自动打开认证页并完成登录）", true);
+            chkAutoSubmit = MakeCheck("自动识别验证码并提交（一键登录不用再点网页里的登录）", true);
+            chkAutoSubmit.Margin = new Thickness(0, 0, 0, 8);
+            chkAutoSubmit.ToolTip = "打开后：填账号密码 → 自动识别验证码 → 自动点「登录」（没过会自动换图重试，最多 3 次）。\n"
+                + "关掉则只帮你填账号密码，验证码和登录按钮自己点。";
+            panelPortalOpts.Children.Add(chkAutoSubmit);
+
+            chkPortalAutoConnect = MakeCheck("开机自动打开认证页并登录", true);
             chkPortalAutoConnect.Margin = new Thickness(0, 0, 0, 0);
-            chkPortalAutoConnect.VerticalAlignment = VerticalAlignment.Center;
-            chkPortalAutoConnect.ToolTip = "打开后：每次开机自动打开认证页，自动填账号密码、"
-                + "自动认验证码、自动点「登录」（最多重试 3 次），登上去了窗口自己关掉。\n"
-                + "关掉后：开机只在后台静默启动，不弹窗也不登录 —— "
-                + "需要上网时点主页的「立即连接」就行。\n"
-                + "（夜间免打扰时段内始终不弹。）";
+            chkPortalAutoConnect.ToolTip = "打开后：每次开机自动打开认证页完成登录（夜间免打扰时段内不弹）。\n"
+                + "关掉后：开机只在后台静默待命，需要上网时点主页「一键认证」。";
             panelPortalOpts.Children.Add(chkPortalAutoConnect);
 
-            // 「登录完成后」的两个选项 —— 放进子容器，好在"开机自动连接"关掉时整块置灰
             panelPortalCloseOpts = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
             panelPortalCloseOpts.Children.Add(new TextBlock
             {
@@ -171,7 +243,7 @@ namespace CampusNetHelper
 
             rbPortalAuto = new RadioButton
             {
-                Content = "自动关闭窗口",
+                Content = "自动关闭认证窗口",
                 GroupName = "PortalStartup",
                 Foreground = new SolidColorBrush(Theme.TextPrimary),
                 FontSize = 12
@@ -191,22 +263,25 @@ namespace CampusNetHelper
             authPanel.Children.Add(panelPortalOpts);
 
             lblAuthHint = HintLine("");
-            lblAuthHint.Margin = new Thickness(0, 10, 0, 0);
+            lblAuthHint.Margin = new Thickness(0, 12, 0, 0);
             authPanel.Children.Add(lblAuthHint);
 
-            stack.Children.Add(Divider());
+            stack.Children.Add(MakeSettingCard(authPanel));
+            return WrapTabScroll(stack);
+        }
 
-            // ---------- 自动化 ----------
-            stack.Children.Add(SectionTitle("自动化"));
+        private UIElement BuildTabAutomation()
+        {
+            var stack = new StackPanel();
 
-            chkAutoReconnect = MakeCheck("断线后自动重连", true);
-            stack.Children.Add(chkAutoReconnect);
+            // 1) 重连与保活
+            var cardConn = new StackPanel();
+            cardConn.Children.Add(SectionTitle("重连与保活"));
 
-            var rowIv = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Margin = new Thickness(24, 8, 0, 0)
-            };
+            chkAutoReconnect = MakeCheck("断线或拔插网线后自动重连", true);
+            cardConn.Children.Add(chkAutoReconnect);
+
+            var rowIv = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(24, 8, 0, 0) };
             rowIv.Children.Add(new TextBlock
             {
                 Text = "检测间隔（秒）",
@@ -226,17 +301,13 @@ namespace CampusNetHelper
                 CaretBrush = new SolidColorBrush(Theme.TextPrimary)
             };
             rowIv.Children.Add(txtInterval);
-            stack.Children.Add(rowIv);
+            cardConn.Children.Add(rowIv);
 
-            // ---------- 心跳保活 ----------
             chkKeepAlive = MakeCheck("保持连接活跃（防学校空闲下线）", true);
-            stack.Children.Add(chkKeepAlive);
+            chkKeepAlive.Margin = new Thickness(0, 12, 0, 0);
+            cardConn.Children.Add(chkKeepAlive);
 
-            var rowKa = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Margin = new Thickness(24, 8, 0, 0)
-            };
+            var rowKa = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(24, 8, 0, 0) };
             rowKa.Children.Add(new TextBlock
             {
                 Text = "心跳间隔（分钟）",
@@ -256,36 +327,29 @@ namespace CampusNetHelper
                 CaretBrush = new SolidColorBrush(Theme.TextPrimary)
             };
             rowKa.Children.Add(txtKeepAlive);
-            stack.Children.Add(rowKa);
+            cardConn.Children.Add(rowKa);
 
             lblKeepAliveHint = new TextBlock
             {
-                Text = "很多学校会在「空闲 N 分钟」或「在线满 N 小时」时把连接踢掉。"
-                     + "开启后，程序在联网期间每隔一段时间发一个极小的请求，"
-                     + "让接入设备认为这条链路一直是活的（请求响应体为空，流量可以忽略）。",
+                Text = "很多学校会在「空闲 N 分钟」后把连接踢掉。开启后每隔一段时间发一个空包，"
+                     + "让设备认为链路一直是活的（流量可忽略）。",
                 FontSize = 11,
                 Foreground = new SolidColorBrush(Theme.TextFaint),
                 TextWrapping = TextWrapping.Wrap,
                 LineHeight = 18,
                 Margin = new Thickness(24, 6, 0, 0)
             };
-            stack.Children.Add(lblKeepAliveHint);
+            cardConn.Children.Add(lblKeepAliveHint);
+            stack.Children.Add(MakeSettingCard(cardConn));
 
-            chkSilent = MakeCheck("开机自动启动（登录后静默运行）", false);
-            stack.Children.Add(chkSilent);
+            // 2) 夜间免打扰（修复原先说明错位贴到定时断网下面的问题）
+            var cardQuiet = new StackPanel();
+            cardQuiet.Children.Add(SectionTitle("夜间免打扰与定时断网"));
 
-            chkCloseToTray = MakeCheck("关闭窗口时最小化到托盘", true);
-            stack.Children.Add(chkCloseToTray);
-
-            // ---------- 夜间免打扰 ----------
             chkNightQuiet = MakeCheck("夜间免打扰（时段内不检测、不重连、不弹提示）", false);
-            stack.Children.Add(chkNightQuiet);
+            cardQuiet.Children.Add(chkNightQuiet);
 
-            var rowQuiet = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Margin = new Thickness(24, 8, 0, 0)
-            };
+            var rowQuiet = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(24, 8, 0, 0) };
             rowQuiet.Children.Add(new TextBlock
             {
                 Text = "免打扰时段",
@@ -307,26 +371,30 @@ namespace CampusNetHelper
             rowQuiet.Children.Add(txtQuietEnd);
             rowQuiet.Children.Add(new TextBlock
             {
-                Text = "（可跨零点，比如 23:30 → 07:00）",
+                Text = "（可跨零点）",
                 VerticalAlignment = VerticalAlignment.Center,
                 Foreground = new SolidColorBrush(Theme.TextFaint),
                 FontSize = 11,
                 Margin = new Thickness(8, 0, 0, 0)
             });
-            stack.Children.Add(rowQuiet);
+            cardQuiet.Children.Add(rowQuiet);
 
-            // ---------- 定时断网 ----------
-            // 夜间免打扰的镜像场景：熄灯后自动断开、早上自动连回来。
-            // 免打扰是"不动手也不吵"，这个是"真的断掉"—— 有些学校夜里断网，
-            // 提前断开能避免被记一堆异常；也是"自律/家长"场景想要的。
-            chkTimeOff = MakeCheck("定时断网（时段内自动断开，到点自动连回来）", false);
-            stack.Children.Add(chkTimeOff);
-
-            var rowOff = new StackPanel
+            cardQuiet.Children.Add(new TextBlock
             {
-                Orientation = Orientation.Horizontal,
-                Margin = new Thickness(24, 8, 0, 0)
-            };
+                Text = "这段时间里程序完全不打扰：不检测网络、不自动重连、不弹任何提示。"
+                     + "宿舍夜里断电断网时开着它最省心；已经连着的网络不会因此被断开。",
+                FontSize = 11,
+                Foreground = new SolidColorBrush(Theme.TextFaint),
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 18,
+                Margin = new Thickness(24, 6, 0, 0)
+            });
+
+            chkTimeOff = MakeCheck("定时断网（时段内主动断开，到点自动连回来）", false);
+            chkTimeOff.Margin = new Thickness(0, 14, 0, 0);
+            cardQuiet.Children.Add(chkTimeOff);
+
+            var rowOff = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(24, 8, 0, 0) };
             rowOff.Children.Add(new TextBlock
             {
                 Text = "断网时段",
@@ -348,19 +416,18 @@ namespace CampusNetHelper
             rowOff.Children.Add(txtTimeOffEnd);
             rowOff.Children.Add(new TextBlock
             {
-                Text = "（可跨零点；时段内不重连）",
+                Text = "（可跨零点）",
                 VerticalAlignment = VerticalAlignment.Center,
                 Foreground = new SolidColorBrush(Theme.TextFaint),
                 FontSize = 11,
                 Margin = new Thickness(8, 0, 0, 0)
             });
-            stack.Children.Add(rowOff);
+            cardQuiet.Children.Add(rowOff);
 
-            stack.Children.Add(new TextBlock
+            cardQuiet.Children.Add(new TextBlock
             {
-                Text = "这段时间里程序完全不打扰：不检测网络、不重试拨号、不弹任何提示。"
-                     + "宿舍夜里会断电断网，开着它最省心 —— 通电通网后（或时段结束时）会自动连上。"
-                     + "已经连着的网络不会因此被断开。",
+                Text = "拨号模式下到达开始时间会主动断开宽带连接，结束时间后自动连回；"
+                     + "网页认证模式下时段内暂停自动重连。",
                 FontSize = 11,
                 Foreground = new SolidColorBrush(Theme.TextFaint),
                 TextWrapping = TextWrapping.Wrap,
@@ -368,16 +435,66 @@ namespace CampusNetHelper
                 Margin = new Thickness(24, 6, 0, 0)
             });
 
-            stack.Children.Add(Divider());
+            stack.Children.Add(MakeSettingCard(cardQuiet));
+            return WrapTabScroll(stack);
+        }
 
-            // ---------- 外观 ----------
-            stack.Children.Add(SectionTitle("外观"));
+        private UIElement BuildTabStartupAndTheme()
+        {
+            var stack = new StackPanel();
 
-            var themeRow = new StackPanel
+            // 1) 开机与托盘（把普通自启和管理员自启合并到同一张卡片讲清楚）
+            var cardBoot = new StackPanel();
+            cardBoot.Children.Add(SectionTitle("开机启动与托盘"));
+
+            chkSilent = MakeCheck("开机自动静默启动（推荐：放入系统「启动」文件夹）", false);
+            cardBoot.Children.Add(chkSilent);
+
+            chkCloseToTray = MakeCheck("关闭主窗口时最小化到右下角托盘", true);
+            cardBoot.Children.Add(chkCloseToTray);
+
+            cardBoot.Children.Add(Divider());
+
+            cardBoot.Children.Add(new TextBlock
             {
-                Orientation = Orientation.Horizontal,
-                Margin = new Thickness(0, 10, 0, 0)
+                Text = "进阶：计划任务自启（管理员权限，与上面的「启动文件夹」二选一）",
+                FontSize = 12,
+                FontWeight = FontWeights.Medium,
+                Foreground = new SolidColorBrush(Theme.TextPrimary)
+            });
+
+            lblAutostart = new TextBlock
+            {
+                FontSize = 11,
+                Foreground = new SolidColorBrush(Theme.TextMuted),
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 19,
+                Margin = new Thickness(0, 6, 0, 0)
             };
+            cardBoot.Children.Add(lblAutostart);
+
+            cardBoot.Children.Add(new TextBlock
+            {
+                Text = "仅在需要最高权限静默启动时才装这一项；普通上网用上面「启动文件夹」就够了。",
+                FontSize = 11,
+                Foreground = new SolidColorBrush(Theme.TextFaint),
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 18,
+                Margin = new Thickness(0, 6, 0, 0)
+            });
+
+            btnAutostart = MainWindow.MakeButton("以管理员身份安装自启",
+                Theme.GlassCard, Theme.TextPrimary, Theme.GlassBorder, ToggleAutostart);
+            btnAutostart.HorizontalAlignment = HorizontalAlignment.Left;
+            btnAutostart.Margin = new Thickness(0, 10, 0, 0);
+            cardBoot.Children.Add(btnAutostart);
+            stack.Children.Add(MakeSettingCard(cardBoot));
+
+            // 2) 外观
+            var cardTheme = new StackPanel();
+            cardTheme.Children.Add(SectionTitle("外观"));
+
+            var themeRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
             themeRow.Children.Add(new TextBlock
             {
                 Text = "主题",
@@ -394,58 +511,29 @@ namespace CampusNetHelper
             cmbTheme.SelectedIndex = ThemeIndex(Theme.Preference);
             cmbTheme.SelectionChanged += CmbTheme_SelectionChanged;
             themeRow.Children.Add(cmbTheme);
-            stack.Children.Add(themeRow);
+            cardTheme.Children.Add(themeRow);
 
             lblThemeHint = new TextBlock
             {
-                Text = "选「跟随系统」时，改 Windows 的「设置 → 个性化 → 颜色」本程序会自动跟着变；"
-                     + "选固定则始终使用所选外观。",
+                Text = "选「跟随系统」时，改 Windows 个性化颜色会自动跟着变；选固定则始终使用所选外观。",
                 FontSize = 11,
                 Foreground = new SolidColorBrush(Theme.TextFaint),
                 TextWrapping = TextWrapping.Wrap,
                 LineHeight = 18,
                 Margin = new Thickness(0, 8, 0, 0)
             };
-            stack.Children.Add(lblThemeHint);
+            cardTheme.Children.Add(lblThemeHint);
+            stack.Children.Add(MakeSettingCard(cardTheme));
 
-            stack.Children.Add(Divider());
+            return WrapTabScroll(stack);
+        }
 
-            // ---------- 开机自启（提权） ----------
-            stack.Children.Add(SectionTitle("开机自启（管理员权限）"));
+        private UIElement BuildTabAbout()
+        {
+            var stack = new StackPanel();
 
-            lblAutostart = new TextBlock
-            {
-                FontSize = 11,
-                Foreground = new SolidColorBrush(Theme.TextMuted),
-                TextWrapping = TextWrapping.Wrap,
-                LineHeight = 19,
-                Margin = new Thickness(0, 10, 0, 0)
-            };
-            stack.Children.Add(lblAutostart);
-
-            var hint = new TextBlock
-            {
-                Text = "安装后会创建一个「登录时以最高权限运行」的计划任务，只在安装时需要确认一次权限，"
-                     + "之后每次开机都会静默启动，不再弹窗。\n\n"
-                     + "如果只是普通上网，不需要装这一项。",
-                FontSize = 11,
-                Foreground = new SolidColorBrush(Theme.TextFaint),
-                TextWrapping = TextWrapping.Wrap,
-                LineHeight = 18,
-                Margin = new Thickness(0, 8, 0, 0)
-            };
-            stack.Children.Add(hint);
-
-            btnAutostart = MainWindow.MakeButton("以管理员身份安装自启",
-                Theme.GlassCard, Theme.TextPrimary, Theme.GlassBorder, ToggleAutostart);
-            btnAutostart.HorizontalAlignment = HorizontalAlignment.Left;
-            btnAutostart.Margin = new Thickness(0, 12, 0, 0);
-            stack.Children.Add(btnAutostart);
-
-            stack.Children.Add(Divider());
-
-            // ---------- 关于 ----------
-            stack.Children.Add(SectionTitle("关于"));
+            var cardAbout = new StackPanel();
+            cardAbout.Children.Add(SectionTitle("关于与更新"));
 
             var about = new TextBlock
             {
@@ -453,36 +541,22 @@ namespace CampusNetHelper
                 Foreground = new SolidColorBrush(Theme.TextMuted),
                 TextWrapping = TextWrapping.Wrap,
                 LineHeight = 20,
-                Margin = new Thickness(0, 10, 0, 0)
+                Margin = new Thickness(0, 8, 0, 0)
             };
             about.Text = "校园网助手 v" + MainWindow.VersionText + "\n"
-                + "一个轻量的校园网连接与体检小工具。\n\n"
-                + "· 拨号使用 Windows 系统自带的宽带连接功能\n"
-                + "· 账号密码只保存在本机，不会上传\n"
-                + "· 连接写入系统电话簿，与「网络和共享中心」一致\n"
-                + "· 界面主题：" + Theme.PrefLabel(Theme.Preference)
-                + "（当前 " + Theme.Name(Theme.Current) + "）\n\n"
-                + "配置文件目录：\n" + ConfigStore.AppDataDir;
-            stack.Children.Add(about);
+                + "轻量免安装的校园网连接与诊断工具。\n\n"
+                + "· 账号密码只保存在本机，不会上传到任何服务器\n"
+                + "· 拨号使用 Windows 系统自带宽带连接，与「网络和共享中心」一致\n\n"
+                + "配置与日志目录：\n" + ConfigStore.AppDataDir;
+            cardAbout.Children.Add(about);
 
             var btnLog = MainWindow.MakeButton("打开配置与日志目录",
                 Theme.GlassCard, Theme.TextPrimary, Theme.GlassBorder, OpenLogDir);
             btnLog.HorizontalAlignment = HorizontalAlignment.Left;
-            btnLog.Margin = new Thickness(0, 12, 0, 0);
-            stack.Children.Add(btnLog);
+            btnLog.Margin = new Thickness(0, 10, 0, 0);
+            cardAbout.Children.Add(btnLog);
 
-            // ---------- 检查更新（C5）----------
-            // 放在「关于」里最自然：用户想找版本信息时，顺手就能检查一下。
-            // 说明写清楚"只提示、不自动装"—— 这是绿色软件的克制，也是用户的安心点。
-            // ⚠️ 2026-10-15：更新源已从 GitHub 换成 **Gitee**（GitHub 在校园网里连不上，
-            //    原来那套等于形同虚设）。发现新版后会**问用户要不要打开下载页**，
-            //    不替他决定、也不悄悄弹浏览器。
-            var rowUpd = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Margin = new Thickness(0, 12, 0, 0)
-            };
-
+            var rowUpd = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 14, 0, 0) };
             chkCheckUpdate = MakeCheck("自动检查更新（发现新版会问你要不要打开下载页）", true);
             chkCheckUpdate.Margin = new Thickness(0, 0, 0, 0);
             chkCheckUpdate.VerticalAlignment = VerticalAlignment.Center;
@@ -493,51 +567,17 @@ namespace CampusNetHelper
                 delegate() { owner.RunUpdateCheck(true); });
             btnCheckNow.Margin = new Thickness(12, 0, 0, 0);
             rowUpd.Children.Add(btnCheckNow);
+            cardAbout.Children.Add(rowUpd);
 
-            stack.Children.Add(rowUpd);
-
-            // ---------- 验证码样本采集（C9）----------
-            // 和"检查更新"一样，跟连接行为完全无关，所以单独存、不进 ApplySettings 那串参数。
-            // 默认**开着** —— 关着就永远攒不到带标签的样本，识别那一步也就无从谈起。
-            // 但必须给一个明确的开关和一句实话：只存本机、不联网。
-            var rowCap = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Margin = new Thickness(0, 10, 0, 0)
-            };
+            // 验证码样本采集主要供开发测试用：仍保留控件以便读写，但正式版界面不再打扰普通用户
             chkCaptchaSample = MakeCheck("记下验证码样本（只存本机，不联网上传）", true);
-            chkCaptchaSample.Margin = new Thickness(0, 0, 0, 0);
-            chkCaptchaSample.VerticalAlignment = VerticalAlignment.Center;
-            chkCaptchaSample.ToolTip = "登录成功时，把「当时那张验证码图 + 你填的 4 位」存到本机，"
-                + "用于以后做验证码识别。存在 %AppData%\\CampusNetHelper\\captcha-samples\\，"
-                + "不上传、不影响登录。随时可以关掉。";
-            rowCap.Children.Add(chkCaptchaSample);
-            stack.Children.Add(rowCap);
+            chkCaptchaSample.Margin = new Thickness(0, 12, 0, 0);
+            chkCaptchaSample.ToolTip = "存在 %AppData%\\CampusNetHelper\\captcha-samples\\，用于优化识别模型。";
+            chkCaptchaSample.Visibility = MainWindow.IsTestBuild() ? Visibility.Visible : Visibility.Collapsed;
+            cardAbout.Children.Add(chkCaptchaSample);
 
-            // ---------- 网页认证：自动填验证码并提交（2026-10-12 海辰要求全自动）----------
-            // 关掉就退回"只填账号密码、验证码和登录按钮都由人来"的保守行为。
-            var rowAutoSubmit = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Margin = new Thickness(0, 10, 0, 0)
-            };
-            chkAutoSubmit = MakeCheck("网页认证：自动填验证码并提交（一键登录不用再点网页里的登录）", true);
-            chkAutoSubmit.Margin = new Thickness(0, 0, 0, 0);
-            chkAutoSubmit.VerticalAlignment = VerticalAlignment.Center;
-            chkAutoSubmit.ToolTip = "打开后：填账号密码 → 自动识别验证码 → 自动点「登录」。\n"
-                + "没登上去会自动换一张验证码重试，最多 3 次（每次失败学校端都会记一次登录失败，"
-                + "所以有上限，不会一直试）。\n"
-                + "关掉则恢复保守行为：只帮你填账号密码，验证码和登录按钮都自己来。";
-            rowAutoSubmit.Children.Add(chkAutoSubmit);
-            stack.Children.Add(rowAutoSubmit);
-
-            var btnSave = MainWindow.MakeButton("保存并校验设置（本页已自动保存）",
-                Theme.Accent, Theme.OnAccent, Theme.Accent, SaveToOwner);
-            btnSave.HorizontalAlignment = HorizontalAlignment.Left;
-            btnSave.Margin = new Thickness(0, 18, 0, 0);
-            stack.Children.Add(btnSave);
-
-            Content = scroll;
+            stack.Children.Add(MakeSettingCard(cardAbout));
+            return WrapTabScroll(stack);
         }
 
         private static TextBlock SectionTitle(string text)
@@ -588,7 +628,7 @@ namespace CampusNetHelper
             {
                 lblAuthHint.Text = portal
                     ? "选它之后：开机自启不再静默拨号，而是打开网页认证页并自动登录"
-                      + "（想关掉就取消上面的「开机自动连接」；夜间免打扰时段内不弹）。"
+                      + "（想关掉就取消上面的「开机自动打开认证页并登录」；夜间免打扰时段内不弹）。"
                     : "选它之后：开机自启在后台静默拨号，保持原来的行为，不会弹窗打扰。";
             }
         }
@@ -635,9 +675,9 @@ namespace CampusNetHelper
             //       ① 在这里挂 Checked/Unchecked 两个事件
             //       ② 在加载路径里回填（见 LoadFromOwner / 各处 IsChecked = ...）
             if (chkSilent != null)
-                chkSilent.Checked += delegate { RequestAutoSave(); };
+                chkSilent.Checked += delegate { OnSilentChanged(); };
             if (chkSilent != null)
-                chkSilent.Unchecked += delegate { RequestAutoSave(); };
+                chkSilent.Unchecked += delegate { OnSilentChanged(); };
 
             // 夜间免打扰：开关和时段都要存
             if (chkNightQuiet != null)
@@ -773,6 +813,31 @@ namespace CampusNetHelper
             }
         }
 
+        private void OnSilentChanged()
+        {
+            if (_loading) return;
+            try
+            {
+                string note = owner.ApplySilentSettingFromWindow(chkSilent.IsChecked == true);
+                _loading = true;
+                try { chkSilent.IsChecked = owner.SilentEnabled(); }
+                finally { _loading = false; }
+
+                if (!string.IsNullOrEmpty(note))
+                {
+                    MessageBox.Show(note, "开机自启", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                else
+                {
+                    SetSaveHint("已自动保存 ✓");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("保存开机静默自启失败: " + ex.Message);
+            }
+        }
+
         private void SetSaveHint(string text)
         {
             if (lblAutoSaveHint == null) return;
@@ -820,7 +885,7 @@ namespace CampusNetHelper
                 ConfigStore.SaveSettings(disk, out msg);
                 SetSaveHint(chkPortalAutoConnect.IsChecked == true
                     ? "已自动保存 ✓ 开机后会自动完成网页登录"
-                    : "已自动保存 ✓ 开机后不再自动登录（需要时点「立即连接」）");
+                    : "已自动保存 ✓ 开机后不再自动登录（需要时点「一键认证」）");
             }
             catch (Exception ex)
             {

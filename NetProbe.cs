@@ -519,5 +519,120 @@ namespace CampusNetHelper
             }
             return false;
         }
+
+        /// <summary>
+        /// 检查当前是否至少有一张非虚拟物理网卡（有线或无线）处于连通状态（Up）。
+        ///
+        /// 为什么需要它（而不是只用 HealthReport.IsWiredMediaConnected）：
+        ///   网页认证模式不仅有插网线，也可能走宿舍/教学楼 Wi-Fi；
+        ///   只要有线或无线物理网卡在线，就说明具备访问认证网关的链路条件。
+        ///   全部物理网卡断开（例如拔掉网线且没连 Wi-Fi）时，立即停掉无效请求，
+        ///   等网卡恢复后再自动刷新认证页。
+        /// </summary>
+        internal static bool HasActivePhysicalLink(out string detail)
+        {
+            detail = "";
+            try
+            {
+                NetworkInterface[] all = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < all.Length; i++)
+                {
+                    NetworkInterface ni = all[i];
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    if (IsVirtualAdapter(ni)) continue;
+
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Ethernet
+                        || ni.NetworkInterfaceType == NetworkInterfaceType.GigabitEthernet
+                        || ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
+                    {
+                        detail = (ni.Name ?? "") + " (" + KindOf(ni) + ")";
+                        return true;
+                    }
+                }
+                detail = "没有已连通的有线或无线物理网卡";
+                return false;
+            }
+            catch
+            {
+                // 枚举网卡异常时 fail-open，避免误判断网把正常流程卡死
+                detail = "网卡状态读取异常，按可用处理";
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// 检查活跃的非虚拟物理网卡是否已拿到有效单播 IPv4（排除 127./169.254./0.）。
+        ///
+        /// 为什么需要它：
+        ///   刚插回网线时 Windows 会先报链路 Up，但 DHCP 往往还要慢 1~4 秒才分配好 IP。
+        ///   如果不等待有效 IPv4 就立刻导航认证页，IE 内核仍会直接进报错页。
+        /// </summary>
+        internal static bool HasValidLocalIpv4()
+        {
+            try
+            {
+                NetworkInterface[] all = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < all.Length; i++)
+                {
+                    NetworkInterface ni = all[i];
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    if (IsVirtualAdapter(ni)) continue;
+
+                    if (ni.NetworkInterfaceType != NetworkInterfaceType.Ethernet
+                        && ni.NetworkInterfaceType != NetworkInterfaceType.GigabitEthernet
+                        && ni.NetworkInterfaceType != NetworkInterfaceType.Wireless80211)
+                    {
+                        continue;
+                    }
+
+                    foreach (UnicastIPAddressInformation ua in ni.GetIPProperties().UnicastAddresses)
+                    {
+                        if (ua.Address == null) continue;
+                        if (ua.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) continue;
+                        string ip = ua.Address.ToString();
+                        if (ip.StartsWith("127.") || ip.StartsWith("169.254.") || ip.StartsWith("0.")) continue;
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>
+        /// 判断内嵌浏览器当前是否停在 IE 内核的断网/无法访问错误页。
+        ///
+        /// 为什么需要它：
+        ///   断网时 IE 控件会跳到 res://ieframe.dll/dnserror.htm 之类内置页面，
+        ///   如果此时简单调用 browser.Refresh()，IE 只会刷新错误页自身，不会跳回原认证网址。
+        ///   识别出错误页后，恢复网络时必须重新 Navigate 原网址。
+        /// </summary>
+        internal static bool IsIeErrorUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return true;
+            string u = url.Trim();
+            if (u.Length == 0) return true;
+
+            if (u.StartsWith("res://ieframe.dll/", StringComparison.OrdinalIgnoreCase)
+                || u.StartsWith("res://shdoclc.dll/", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            string lower = u.ToLowerInvariant();
+            if (lower.IndexOf("dnserror.htm", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("navcancl.htm", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("offcancl.htm", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("http_404.htm", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("http_gen.htm", StringComparison.Ordinal) >= 0)
+            {
+                return true;
+            }
+            return false;
+        }
     }
 }

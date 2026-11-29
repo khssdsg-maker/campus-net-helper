@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -58,6 +59,8 @@ namespace CampusNetHelper
         private CheckBox chkAuto;
         private CheckBox chkAutoClose;
         private Button btnLogin;
+        private Button btnToggleAdvanced;
+        private Border panelAdvanced;
         private TextBlock lblStatus;
         private TextBlock lblFound;
         // 「保存登录信息」提示行（页面有那个勾时才显示）。见 UpdateSaveLoginHint。
@@ -277,6 +280,22 @@ namespace CampusNetHelper
         ///    不加这道闸就会起两个线程同时轮询、连上后重复 Close。
         /// </summary>
         private bool _autoCloseGuardRunning = false;
+
+        // ------------------------------------------------------------------
+        // 断网后重插网线自动刷新认证页
+        //
+        // 为什么需要它：
+        //   断网时 IE 内核会停在 res://ieframe.dll/dnserror.htm 错误页；
+        //   等用户插回网线时，如果只是调 browser.Refresh() 会继续刷错误页本身，
+        //   且之前的自动重连看到窗口还开着就直接放弃，导致页面永远卡在未联网状态。
+        //   这里监听系统网卡与 IP 变化，一旦恢复且获取到 IP，立刻重新 Navigate 原网址。
+        // ------------------------------------------------------------------
+        private bool _wasOfflineOrErrorPage = false;
+        private bool _lastPhysicalUp = true;
+        private DispatcherTimer _netRecoverTimer;
+        private int _netRecoverIpWaitLeft = 0;
+        private NetworkAvailabilityChangedEventHandler _netAvailabilityHandler;
+        private NetworkAddressChangedEventHandler _netAddressHandler;
 
         /// <summary>由 MainWindow 在开机自启场景调用，设置"登录成功后自动关闭"。</summary>
         internal void SetStartupAutoClose(bool autoClose)
@@ -524,9 +543,41 @@ namespace CampusNetHelper
             BuildUi();
             LoadFromOwner();
 
+            string linkDetailInit;
+            _lastPhysicalUp = NetProbe.HasActivePhysicalLink(out linkDetailInit);
+            if (!_lastPhysicalUp) _wasOfflineOrErrorPage = true;
+
+            _netAvailabilityHandler = delegate(object s, NetworkAvailabilityEventArgs ev)
+            {
+                ScheduleNetworkRecovery("系统网络可用性变化");
+            };
+            _netAddressHandler = delegate(object s, EventArgs ev)
+            {
+                ScheduleNetworkRecovery("网卡 IP 地址变化");
+            };
+            try
+            {
+                NetworkChange.NetworkAvailabilityChanged += _netAvailabilityHandler;
+                NetworkChange.NetworkAddressChanged += _netAddressHandler;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("订阅网络恢复事件失败: " + ex.Message);
+            }
+
             Loaded += (s, e) => { Navigate(txtUrl.Text, true); };
             Closed += delegate(object s, EventArgs e)
             {
+                try
+                {
+                    if (_netAvailabilityHandler != null)
+                        NetworkChange.NetworkAvailabilityChanged -= _netAvailabilityHandler;
+                    if (_netAddressHandler != null)
+                        NetworkChange.NetworkAddressChanged -= _netAddressHandler;
+                }
+                catch { }
+                try { if (_netRecoverTimer != null) _netRecoverTimer.Stop(); } catch { }
+
                 if (_collectTimer != null) _collectTimer.Stop();   // 攒图定时器随窗口关停
                 try
                 {
@@ -549,6 +600,122 @@ namespace CampusNetHelper
                 }
                 catch { }
             };
+        }
+
+        /// <summary>
+        /// 收到系统网卡或 IP 变化事件后防抖调度：等 1.5 秒再检查链路并决定是否刷新认证页。
+        /// </summary>
+        private void ScheduleNetworkRecovery(string reason)
+        {
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    try
+                    {
+                        if (_netRecoverTimer == null)
+                        {
+                            _netRecoverTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+                            _netRecoverTimer.Tick += delegate(object s, EventArgs e)
+                            {
+                                _netRecoverTimer.Stop();
+                                OnNetworkRecoverTick();
+                            };
+                        }
+                        _netRecoverIpWaitLeft = 6;   // 最多等 6 × 1.5s = 9s 等待 DHCP 分配 IP
+                        _netRecoverTimer.Stop();
+                        _netRecoverTimer.Start();
+                    }
+                    catch { }
+                }));
+            }
+            catch { }
+        }
+
+        private void OnNetworkRecoverTick()
+        {
+            string linkDetail;
+            bool up = NetProbe.HasActivePhysicalLink(out linkDetail);
+            if (!up)
+            {
+                _wasOfflineOrErrorPage = true;
+                _lastPhysicalUp = false;
+                SetStatus("检测到网线断开或网络不可用 —— 恢复后会自动刷新认证页。");
+                return;
+            }
+
+            bool needRecover = !_lastPhysicalUp || _wasOfflineOrErrorPage || IsCurrentlyOnErrorPage();
+            _lastPhysicalUp = true;
+            if (!needRecover) return;
+
+            // 网线刚插好时链路先 Up，但 DHCP 可能还要等几秒才分配到 IPv4
+            if (!NetProbe.HasValidLocalIpv4() && _netRecoverIpWaitLeft > 0)
+            {
+                _netRecoverIpWaitLeft--;
+                SetStatus("网线已接入，正在等待获取本机 IP…");
+                if (_netRecoverTimer != null)
+                {
+                    _netRecoverTimer.Stop();
+                    _netRecoverTimer.Start();
+                }
+                return;
+            }
+
+            ReloadForNetworkRecovery("网卡/IP 已恢复（" + linkDetail + "）");
+        }
+
+        /// <summary>
+        /// 当前内嵌浏览器是否正停在 IE 错误页（或已知断网态）。
+        /// </summary>
+        internal bool IsCurrentlyOnErrorPage()
+        {
+            if (_wasOfflineOrErrorPage) return true;
+            try
+            {
+                if (browser != null && browser.Url != null)
+                {
+                    return NetProbe.IsIeErrorUrl(browser.Url.ToString());
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>
+        /// 网络恢复后重置自动登录额度并重新导航到认证页。
+        /// 严禁用 browser.Refresh()：IE 在错误页上 Refresh 只会刷新错误页自身。
+        /// </summary>
+        internal void ReloadForNetworkRecovery(string reason)
+        {
+            try
+            {
+                _autoAuthAttempts = 0;
+                _autoAuthRunning = false;
+                _autoAuthWaitNext = false;
+                _autoAuthTriedFresh = false;
+                _autoAuthGaveUp = false;
+                _autoAuthRefreshCount = 0;
+                _autoDoneThisLoad = false;
+                _wasOfflineOrErrorPage = false;
+                if (_autoAuthWatchdog != null) _autoAuthWatchdog.Stop();
+                if (_retryTimer != null) _retryTimer.Stop();
+
+                Log.Info("网页认证窗口自动刷新认证页：" + (reason ?? ""));
+                string url = (txtUrl != null && !string.IsNullOrEmpty(txtUrl.Text))
+                    ? txtUrl.Text
+                    : owner.WebAuthUrl();
+                if (string.IsNullOrEmpty(url))
+                {
+                    SetStatus("网络已恢复，但还没有配置认证网址，请点右上角「配置」填写。");
+                    return;
+                }
+                SetStatus("检测到网络已恢复，正在自动刷新认证页…");
+                Navigate(url, false);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("网络恢复刷新认证页失败: " + ex.Message);
+            }
         }
 
         // ==================================================================
@@ -596,35 +763,114 @@ namespace CampusNetHelper
 
         private void BuildUi()
         {
-            var root = new Grid { Margin = new Thickness(16, 14, 16, 14) };
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 0 网址
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 1 功能按钮
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 2 账号/密码
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 3 自动关闭
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 4 状态
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 5 验证码辅助（可折叠）
-            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });  // 6 浏览器
+            var root = new Grid { Margin = new Thickness(16, 12, 16, 14) };
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 0 极简主操作栏
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 1 状态与提示
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 2 折叠配置区
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 3 验证码辅助（按需展开）
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });  // 4 浏览器
 
-            // ---------- 第 1 行：认证网址 ----------
-            // ⚠️ 这一行只放"下拉框 + 输入框 + 打开 + 存"。
-            //    曾经把 4 个按钮全塞在这行，固定宽度要 1062px，比窗口还宽 ——
-            //    结果「导出页面结构」「字段档案」在正常窗口大小下直接被切掉。
-            //    教训：多一行能解决的事，不要靠撑宽窗口。
-            var rowUrl = new StackPanel { Orientation = Orientation.Horizontal };
-            rowUrl.Children.Add(MakeLabel("认证网址"));
+            // ---------- 第 0 行：极简主操作栏（1 排） ----------
+            // 为什么收成 1 排：日常使用只需要"选账号 + 一键登录 + 刷新"，
+            // 把网址列表、密码、自动关闭、字段档案这些低频配置收到折叠区，把面积还给网页。
+            var topBar = new Grid();
+            topBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            topBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            // 已保存的网址，下拉选。像账号下拉那样 ——
-            // 学校认证页不止一个（宿舍/教学楼入口不同、运营商跳转目标不同），
-            // 存下来就不用每次手打完整 IP。
-            cmbUrl = new ComboBox
+            var leftActions = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            leftActions.Children.Add(MakeLabel("账号"));
+            // ⚠️ 不能设 IsEditable = true —— MainWindow.MakeDarkCombo 的自定义模板里
+            // 没有 PART_EditableTextBox，可编辑模式下会渲染成一片空白（选中了也看不见）。
+            cmbAccount = MainWindow.MakeDarkCombo(185);
+            cmbAccount.SelectionChanged += delegate(object s, SelectionChangedEventArgs e)
             {
-                Width = 168,
-                Margin = new Thickness(0, 0, 8, 0),
-                Background = new SolidColorBrush(Theme.FieldBg),
-                Foreground = new SolidColorBrush(Theme.TextPrimary),
-                BorderBrush = new SolidColorBrush(Theme.GlassBorder),
-                ToolTip = "选一个存过的认证网址。选完会自动填进右边的框并打开"
+                FillPassFromSelected();
             };
+            leftActions.Children.Add(cmbAccount);
+
+            btnLogin = MainWindow.MakePrimaryButton("一键登录", OnLoginClick);
+            btnLogin.FontSize = 12;
+            btnLogin.Margin = new Thickness(10, 0, 0, 0);
+            // 2026-10-12：一条龙做完（填账号密码 → 认验证码 → 填 → 点登录 → 失败换一张重试）。
+            btnLogin.ToolTip = "自动填账号密码 + 自动识别验证码 + 自动提交（失败会换一张重试，最多 3 次）";
+            leftActions.Children.Add(btnLogin);
+
+            var btnRefreshPage = MainWindow.MakeGhostButton("刷新", delegate()
+            {
+                ReloadForNetworkRecovery("用户点击刷新");
+            });
+            btnRefreshPage.FontSize = 12;
+            btnRefreshPage.Margin = new Thickness(8, 0, 0, 0);
+            btnRefreshPage.ToolTip = "重新打开当前配置的认证网址（断网重连后也可点这里直接刷新）";
+            leftActions.Children.Add(btnRefreshPage);
+
+            topBar.Children.Add(leftActions);
+
+            btnToggleAdvanced = MainWindow.MakeGhostButton("配置 ▾", delegate()
+            {
+                ToggleAdvancedPanel();
+            });
+            btnToggleAdvanced.FontSize = 12;
+            btnToggleAdvanced.Margin = new Thickness(10, 0, 0, 0);
+            btnToggleAdvanced.VerticalAlignment = VerticalAlignment.Center;
+            btnToggleAdvanced.ToolTip = "展开或收起认证网址、密码、自动化选项与排障工具";
+            Grid.SetColumn(btnToggleAdvanced, 1);
+            topBar.Children.Add(btnToggleAdvanced);
+
+            Grid.SetRow(topBar, 0);
+            root.Children.Add(topBar);
+
+            // ---------- 第 1 行：状态与关键提示 ----------
+            var statusBox = new StackPanel { Margin = new Thickness(0, 8, 0, 6) };
+            lblStatus = MakeHint("");
+            lblStatus.Foreground = new SolidColorBrush(Theme.TextMuted);
+            statusBox.Children.Add(lblStatus);
+
+            lblFound = MakeHint("");
+            lblFound.Visibility = Visibility.Collapsed;
+            statusBox.Children.Add(lblFound);
+
+            // ---------- 「保存登录信息」提示（页面没这个勾时整行折叠） ----------
+            lblSaveHint = MakeHint("");
+            lblSaveHint.Foreground = new SolidColorBrush(Theme.Accent);
+            lblSaveHint.Visibility = Visibility.Collapsed;
+            statusBox.Children.Add(lblSaveHint);
+
+            // ---------- 学工号缺失警告（没问题时整行折叠） ----------
+            lblIdentityHint = MakeHint("");
+            lblIdentityHint.Foreground = new SolidColorBrush(Theme.Warn);
+            lblIdentityHint.Visibility = Visibility.Collapsed;
+            statusBox.Children.Add(lblIdentityHint);
+
+            Grid.SetRow(statusBox, 1);
+            root.Children.Add(statusBox);
+
+            // ---------- 第 2 行：折叠「高级配置区」 ----------
+            panelAdvanced = new Border
+            {
+                Background = new SolidColorBrush(Theme.GlassCard),
+                BorderBrush = new SolidColorBrush(Theme.GlassBorder),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(12, 10, 12, 10),
+                Margin = new Thickness(0, 0, 0, 8),
+                Visibility = Visibility.Collapsed
+            };
+            var advStack = new StackPanel();
+
+            // 1) 认证网址行（用 Grid 避免输入框把右边按钮挤出窗口）
+            var rowUrl = new Grid();
+            rowUrl.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowUrl.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowUrl.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            rowUrl.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var lblUrl = MakeLabel("认证网址");
+            rowUrl.Children.Add(lblUrl);
+
+            cmbUrl = MainWindow.MakeDarkCombo(165);
+            cmbUrl.Margin = new Thickness(0, 0, 8, 0);
+            cmbUrl.ToolTip = "选一个存过的认证网址。选完会自动填进右边的框并打开";
             cmbUrl.SelectionChanged += delegate(object s, SelectionChangedEventArgs e)
             {
                 if (_loadingUrlList) return;      // 装载下拉项时不当作"用户选了"
@@ -636,55 +882,92 @@ namespace CampusNetHelper
                 txtUrl.Text = u;
                 Navigate(u, true);
             };
+            Grid.SetColumn(cmbUrl, 1);
             rowUrl.Children.Add(cmbUrl);
 
             txtUrl = new TextBox
             {
-                // 不写死宽度，让它把这一行剩下的空间都吃掉 ——
-                // 窗口拉宽，输入框跟着变宽，不会留一块空白。
-                MinWidth = 200,
+                MinWidth = 140,
                 Margin = new Thickness(0, 0, 8, 0),
                 Background = new SolidColorBrush(Theme.FieldBg),
                 Foreground = new SolidColorBrush(Theme.TextPrimary),
                 BorderBrush = new SolidColorBrush(Theme.GlassBorder),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(8, 6, 8, 6),
+                Padding = new Thickness(8, 5, 8, 5),
                 CaretBrush = new SolidColorBrush(Theme.TextPrimary)
             };
+            Grid.SetColumn(txtUrl, 2);
             rowUrl.Children.Add(txtUrl);
 
+            var urlBtns = new StackPanel { Orientation = Orientation.Horizontal };
             var btnOpen = MainWindow.MakeGhostButton("打开", delegate() { Navigate(txtUrl.Text, true); });
             btnOpen.FontSize = 12;
-            btnOpen.Margin = new Thickness(0, 0, 8, 0);
-            rowUrl.Children.Add(btnOpen);
+            btnOpen.Margin = new Thickness(0, 0, 6, 0);
+            urlBtns.Children.Add(btnOpen);
 
-            // 「存到列表」：把当前框里的地址记下来，下次下拉就能直接选。
-            // 单独一个按钮而不是"自动存" —— 用户可能只是临时试试某个地址，
-            // 不该让每次导航都往清单里塞一条。
             var btnSaveUrl = MainWindow.MakeGhostButton("存到列表", delegate() { SaveCurrentUrlToList(); });
             btnSaveUrl.FontSize = 12;
+            btnSaveUrl.Margin = new Thickness(0, 0, 6, 0);
             btnSaveUrl.ToolTip = "把这个网址记下来，以后从左边下拉框直接选";
-            rowUrl.Children.Add(btnSaveUrl);
+            urlBtns.Children.Add(btnSaveUrl);
 
             var btnDelUrl = MainWindow.MakeGhostButton("删除", delegate() { DeleteCurrentUrlFromList(); });
             btnDelUrl.FontSize = 12;
-            btnDelUrl.Margin = new Thickness(6, 0, 0, 0);
             btnDelUrl.ToolTip = "从下拉列表里删掉当前这个网址";
-            rowUrl.Children.Add(btnDelUrl);
+            urlBtns.Children.Add(btnDelUrl);
+            Grid.SetColumn(urlBtns, 3);
+            rowUrl.Children.Add(urlBtns);
 
-            Grid.SetRow(rowUrl, 0);
-            root.Children.Add(rowUrl);
+            advStack.Children.Add(rowUrl);
 
-            // ---------- 第 1.5 行：功能按钮 ----------
-            // 用 WrapPanel 而不是 StackPanel：窗口被拉窄时按钮会**自动折到下一行**，
-            // 而不是被右边裁掉。这是"永远看得见所有功能键"的关键。
+            // 2) 密码 + 自动化选项
+            var rowOpts = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+            rowOpts.Children.Add(MakeLabel("密码"));
+            txtPass = new PasswordBox
+            {
+                Width = 165,
+                Margin = new Thickness(0, 0, 14, 0),
+                Background = new SolidColorBrush(Theme.FieldBg),
+                Foreground = new SolidColorBrush(Theme.TextPrimary),
+                BorderBrush = new SolidColorBrush(Theme.GlassBorder),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 5, 8, 5),
+                CaretBrush = new SolidColorBrush(Theme.TextPrimary),
+                FontSize = 12
+            };
+            rowOpts.Children.Add(txtPass);
+
+            chkAuto = new CheckBox
+            {
+                Content = "打开后自动填表并提交",
+                IsChecked = true,
+                Margin = new Thickness(0, 0, 14, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Foreground = new SolidColorBrush(Theme.TextPrimary),
+                FontSize = 12
+            };
+            rowOpts.Children.Add(chkAuto);
+
+            chkAutoClose = new CheckBox
+            {
+                Content = "登录成功后自动关闭本窗口",
+                IsChecked = false,
+                VerticalAlignment = VerticalAlignment.Center,
+                Foreground = new SolidColorBrush(Theme.TextPrimary),
+                FontSize = 12,
+                ToolTip = "勾上后，检测到网络真的连通就自动关窗"
+            };
+            chkAutoClose.Checked += delegate(object s, RoutedEventArgs e) { ApplyAutoCloseToggle(true); };
+            chkAutoClose.Unchecked += delegate(object s, RoutedEventArgs e) { ApplyAutoCloseToggle(false); };
+            rowOpts.Children.Add(chkAutoClose);
+            advStack.Children.Add(rowOpts);
+
+            // 3) 排障工具行
             var rowTools = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
-
-            // 字段档案排在第一个 —— 它是这一屏里最常用、也最能让用户搞明白"程序在填什么"的按钮。
-            var btnProfile = MainWindow.MakePrimaryButton("字段档案", OpenProfileEditor);
+            var btnProfile = MainWindow.MakeGhostButton("教程序认框（字段档案）", OpenProfileEditor);
             btnProfile.FontSize = 12;
-            btnProfile.Margin = new Thickness(0, 0, 8, 6);
-            btnProfile.ToolTip = "教程序认框：指定页面上每个输入框该填什么，存下来。页面框多的时候用它";
+            btnProfile.Margin = new Thickness(0, 0, 8, 0);
+            btnProfile.ToolTip = "如果网页上有多个输入框导致填错，可在这里指定每个框填什么";
             rowTools.Children.Add(btnProfile);
 
             var btnSys = MainWindow.MakeGhostButton("用系统浏览器打开", delegate()
@@ -692,140 +975,20 @@ namespace CampusNetHelper
                 OpenInSystemBrowser(txtUrl.Text);
             });
             btnSys.FontSize = 12;
-            btnSys.Margin = new Thickness(0, 0, 8, 6);
+            btnSys.Margin = new Thickness(0, 0, 8, 0);
             rowTools.Children.Add(btnSys);
 
-            // 调试用：把内嵌浏览器"看到的"页面结构导出到日志。
-            // 排查"明明有密码框，程序却说没找到"这类问题时，这是最直接的证据 ——
-            // 能一次看清 IE 内核拿到的到底是哪个文档、里面有哪些元素。
             var btnDump = MainWindow.MakeGhostButton("导出页面结构", DumpPageStructure);
             btnDump.FontSize = 12;
-            btnDump.Margin = new Thickness(0, 0, 8, 6);
             btnDump.ToolTip = "把当前页面里所有表单元素写进日志，用于排查填表失效";
             rowTools.Children.Add(btnDump);
+            advStack.Children.Add(rowTools);
 
-            Grid.SetRow(rowTools, 1);
-            root.Children.Add(rowTools);
+            panelAdvanced.Child = advStack;
+            Grid.SetRow(panelAdvanced, 2);
+            root.Children.Add(panelAdvanced);
 
-            // ---------- 第 3 行：账号 / 密码 ----------
-            // 也改成 WrapPanel：窗口窄的时候「填表并登录」按钮会折到下一行，
-            // 不会被挤出去看不见。
-            var rowAcc = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
-            rowAcc.Children.Add(MakeLabel("账号"));
-            // ⚠️ 不能设 IsEditable = true —— MainWindow.MakeDarkCombo 的自定义模板里
-            // 没有 PART_EditableTextBox，可编辑模式下会渲染成一片空白（选中了也看不见）。
-            cmbAccount = MainWindow.MakeDarkCombo(200);
-            cmbAccount.SelectionChanged += delegate(object s, SelectionChangedEventArgs e)
-            {
-                FillPassFromSelected();
-            };
-            rowAcc.Children.Add(cmbAccount);
-
-            var lblPw = MakeLabel("密码");
-            lblPw.Margin = new Thickness(16, 0, 0, 0);
-            rowAcc.Children.Add(lblPw);
-
-            txtPass = new PasswordBox
-            {
-                Width = 180,
-                Margin = new Thickness(8, 0, 0, 0),
-                Background = new SolidColorBrush(Theme.FieldBg),
-                Foreground = new SolidColorBrush(Theme.TextPrimary),
-                BorderBrush = new SolidColorBrush(Theme.GlassBorder),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(8, 6, 8, 6),
-                CaretBrush = new SolidColorBrush(Theme.TextPrimary),
-                FontSize = 12
-            };
-            rowAcc.Children.Add(txtPass);
-
-            chkAuto = new CheckBox
-            {
-                Content = "打开后自动填表并提交",
-                IsChecked = true,
-                Margin = new Thickness(16, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                Foreground = new SolidColorBrush(Theme.TextPrimary),
-                FontSize = 12
-            };
-            rowAcc.Children.Add(chkAuto);
-
-            btnLogin = MainWindow.MakePrimaryButton("一键登录", OnLoginClick);
-            btnLogin.FontSize = 12;
-            btnLogin.Margin = new Thickness(16, 0, 0, 0);
-            // 2026-10-12：这个按钮从"填表并登录"改名成"一键登录" —— 因为它现在真的会
-            // 一条龙做完（填账号密码 → 认验证码 → 填 → 点登录 → 失败换一张重试）。
-            // 名字得对得上行为，否则用户会以为还得自己点网页里的登录。
-            btnLogin.ToolTip = "自动填账号密码 + 自动识别验证码 + 自动提交（失败会换一张重试，最多 3 次）";
-            rowAcc.Children.Add(btnLogin);
-
-            Grid.SetRow(rowAcc, 2);
-            root.Children.Add(rowAcc);
-
-            // ---------- 第 4 行：登录成功后自动关闭 ----------
-            var rowAuto = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
-            chkAutoClose = new CheckBox
-            {
-                Content = "登录成功后自动关闭本窗口",
-                IsChecked = false,
-                Foreground = new SolidColorBrush(Theme.TextPrimary),
-                FontSize = 12,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            chkAutoClose.Checked += delegate(object s, RoutedEventArgs e) { ApplyAutoCloseToggle(true); };
-            chkAutoClose.Unchecked += delegate(object s, RoutedEventArgs e) { ApplyAutoCloseToggle(false); };
-            rowAuto.Children.Add(chkAutoClose);
-
-            var autoHint = MakeHint("（勾上后，检测到网络真的连通就自动关窗）");
-            autoHint.Margin = new Thickness(12, 0, 0, 0);
-            autoHint.VerticalAlignment = VerticalAlignment.Center;
-            rowAuto.Children.Add(autoHint);
-
-            Grid.SetRow(rowAuto, 3);
-            root.Children.Add(rowAuto);
-
-            // ---------- 第 5 行：状态 ----------
-            var statusBox = new StackPanel { Margin = new Thickness(0, 8, 0, 8) };
-            lblFound = MakeHint("");
-            lblStatus = MakeHint("");
-            statusBox.Children.Add(lblFound);
-            statusBox.Children.Add(lblStatus);
-
-            // ---------- 第 5.5 行：「保存登录信息」提示（页面没这个勾时整行折叠） ----------
-            // ⚠️ 为什么要有它（2026-10-15）——
-            //    学校认证页新加了「保存登录信息」勾选框（id=MainContent_CheckBoxSaveMe）。
-            //    勾上并登录成功后，**学校服务器会下发一个 7 天有效的持久 cookie**
-            //    （实测名字叫 GUITNETSSO2026_Cookie），之后学校就会自己把账号密码回填进页面。
-            //
-            // ⚠️⚠️ 关键：那个 cookie 是**按浏览器**存的，不是全校通用的。
-            //    实测：海辰在 Edge 里勾过 -> Edge 有这条 cookie；
-            //          我们的窗口用的是 IE 内核 -> 一条都没有（err=259）。
-            //    所以"学校已经帮我们保存了"这句话**对我们窗口不成立** ——
-            //    用户必须在**我们这个窗口里**勾一次，这张卡才会进我们的卡包。
-            //
-            // ⚠️ 程序**绝不替用户勾**（2026-10-15 海辰拍板选的方案 B）——
-            //    勾它等于把上网账号信息存到学校服务器上，该由用户自己知情决定。
-            //    这里只做"告诉他有这么个东西"。
-            lblSaveHint = MakeHint("");
-            lblSaveHint.Foreground = new SolidColorBrush(Theme.Accent);
-            lblSaveHint.Visibility = Visibility.Collapsed;
-            statusBox.Children.Add(lblSaveHint);
-
-            // ---------- 第 5.6 行：学工号缺失警告（没问题时整行折叠） ----------
-            // ⚠️ 为什么单独一个标签、而不是拼进 SetStatus ——
-            //    SetStatus 在后面的分支里会被反复覆盖（"正在提交…"/"换一张重试…"），
-            //    警告拼进去会被冲掉，用户就看不到了。这条必须**一直留着**。
-            lblIdentityHint = MakeHint("");
-            lblIdentityHint.Foreground = new SolidColorBrush(Theme.Warn);
-            lblIdentityHint.Visibility = Visibility.Collapsed;
-            statusBox.Children.Add(lblIdentityHint);
-
-            Grid.SetRow(statusBox, 4);
-            root.Children.Add(statusBox);
-
-            // ---------- 第 6 行：验证码辅助（页面没有验证码时整行折叠） ----------
-            // 为什么放在浏览器**上面**：验证码在网页里往往要滚动才看得见，
-            // 抠出来放大贴在窗口上方，用户不用在页面里找它。
+            // ---------- 第 3 行：验证码辅助（页面没有验证码时整行折叠） ----------
             rowCaptcha = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -834,7 +997,6 @@ namespace CampusNetHelper
             };
             rowCaptcha.Children.Add(MakeLabel("验证码"));
 
-            // 背景固定白：验证码图本身就是白底，跟着主题变会把它衬得看不清。
             var shotWrap = new Border
             {
                 Background = new SolidColorBrush(Colors.White),
@@ -850,9 +1012,7 @@ namespace CampusNetHelper
                 Stretch = Stretch.Fill,
                 ToolTip = "这是页面上的验证码，放大 4 倍显示。看不清就点右边「换一张」"
             };
-            // ⚠️ 必须用平滑（HighQuality）缩放，别改成 NearestNeighbor：
-            //    原图只有 80×24、干扰线本身就是 1px，最近邻会把噪点一起放大成方块，
-            //    实测比"页面自带的显示"更难认（2026-10-02 拿真图四种方案并排比过）。
+            // ⚠️ 必须用平滑（HighQuality）缩放，别改成 NearestNeighbor
             RenderOptions.SetBitmapScalingMode(imgCaptcha, BitmapScalingMode.HighQuality);
             shotWrap.Child = imgCaptcha;
             rowCaptcha.Children.Add(shotWrap);
@@ -864,10 +1024,6 @@ namespace CampusNetHelper
             btnNewCaptcha.ToolTip = "让页面重新要一张验证码图（页面上的那格也会跟着变）";
             rowCaptcha.Children.Add(btnNewCaptcha);
 
-            // 自动攒图（2026-10-24 海辰提议）：点一下就自动连续换图+存档，
-            // 攒验证码训练素材；再点一次停止。只向服务器要图，绝不提交登录。
-            // ⚠️ 仅测试版显示（海辰拍板：自动收集是开发工具，不进用户版）——
-            //    正式版一个多余按钮都不给用户看。
             if (MainWindow.IsTestBuild())
             {
                 btnCollectCaptcha = MainWindow.MakeGhostButton("攒图", OnToggleCollectCaptcha);
@@ -879,48 +1035,30 @@ namespace CampusNetHelper
                 rowCaptcha.Children.Add(btnCollectCaptcha);
             }
 
-            // C9 第二阶段：「自动填写」——识别出候选**填进框**，仅此而已。
-            // ⚠️ 这个按钮绝不会点登录、也不会调用任何 submit。识别错一位就会在学校端
-            //    记一次登录失败，而学校普遍对连续失败有次数限制，所以提交权只能在人手里。
-            //    红线写在 CaptchaAssist 的类注释和 CaptchaOcr 的类注释里。
             btnOcrCaptcha = MainWindow.MakeGhostButton("自动填写", OnCaptchaOcr);
             btnOcrCaptcha.FontSize = 12;
             btnOcrCaptcha.Margin = new Thickness(8, 0, 0, 0);
             btnOcrCaptcha.VerticalAlignment = VerticalAlignment.Top;
-            btnOcrCaptcha.ToolTip = "认出这 4 位并填进输入框（可能错，请核对后再自己点登录）";
+            btnOcrCaptcha.ToolTip = "自动识别当前验证码并填进输入框（支持口算题和 4 位字符）";
             rowCaptcha.Children.Add(btnOcrCaptcha);
-
-            var btnAgainCaptcha = MainWindow.MakeGhostButton("重新抠图", delegate()
-            {
-                _captchaPollKeepRow = true;
-                StartCaptchaPoll(4);
-            });
-            btnAgainCaptcha.FontSize = 12;
-            btnAgainCaptcha.Margin = new Thickness(8, 0, 0, 0);
-            btnAgainCaptcha.VerticalAlignment = VerticalAlignment.Top;
-            btnAgainCaptcha.ToolTip = "页面自己刷新过图就点它，重新取一次当前的图";
-            rowCaptcha.Children.Add(btnAgainCaptcha);
 
             lblCaptchaHint = MakeHint("");
             lblCaptchaHint.Margin = new Thickness(12, 4, 0, 0);
-            lblCaptchaHint.MaxWidth = 300;
+            lblCaptchaHint.MaxWidth = 340;
             rowCaptcha.Children.Add(lblCaptchaHint);
 
-            Grid.SetRow(rowCaptcha, 5);
+            Grid.SetRow(rowCaptcha, 3);
             root.Children.Add(rowCaptcha);
 
-            // ---------- 第 7 行：浏览器 ----------
+            // ---------- 第 4 行：浏览器 ----------
             browser = new System.Windows.Forms.WebBrowser();
             browser.ScriptErrorsSuppressed = true;
             browser.DocumentCompleted += OnDocumentCompleted;
             browser.NewWindow += (s, e) =>
             {
-                // 有些学校的"登录"按钮是 target="_blank"，会要求弹新窗口。
-                // WebBrowser 的 NewWindow 事件参数里**拿不到目标地址**（只有 Cancel），
-                // 所以只能拦下来 + 提示用户，不能自己把这个地址接住继续导航。
                 e.Cancel = true;
                 SetStatus("页面想弹出一个新窗口，已经拦下了。如果登录按钮点不动，"
-                    + "点上面的「用系统浏览器打开」，在浏览器里登录一次也一样。");
+                    + "点「配置 ▾ → 用系统浏览器打开」即可。");
             };
 
             host = new WindowsFormsHost { Child = browser };
@@ -931,10 +1069,28 @@ namespace CampusNetHelper
                 BorderThickness = new Thickness(1),
                 Child = host
             };
-            Grid.SetRow(frame, 6);
+            Grid.SetRow(frame, 4);
             root.Children.Add(frame);
 
             Content = root;
+        }
+
+        private void SetAdvancedVisible(bool show)
+        {
+            if (panelAdvanced != null)
+            {
+                panelAdvanced.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (btnToggleAdvanced != null)
+            {
+                btnToggleAdvanced.Content = show ? "收起配置 ▴" : "配置 ▾";
+            }
+        }
+
+        private void ToggleAdvancedPanel()
+        {
+            if (panelAdvanced == null) return;
+            SetAdvancedVisible(panelAdvanced.Visibility != Visibility.Visible);
         }
 
         private static TextBlock MakeLabel(string text)
@@ -995,13 +1151,13 @@ namespace CampusNetHelper
 
             if (_accounts.Count == 0)
             {
-                SetStatus("还没有保存过账号 —— 先关掉这个窗口，在主界面点「管理账号」加一个，再回来登录。"
-                    + "认证网址填在上面，填好后会自动记住。");
+                SetAdvancedVisible(true);
+                SetStatus("还没有保存过账号 —— 先在主界面点「管理账号」加一个，再回来点「一键登录」。");
             }
             else if (string.IsNullOrEmpty(url))
             {
-                SetStatus("第一次用：把你们学校的认证网页地址填到上面，点「打开」。"
-                    + "地址填好后点「存到列表」，下次从左边下拉框直接选就行。");
+                SetAdvancedVisible(true);
+                SetStatus("第一次用：在下方配置区填入学校认证网址并点「打开」。");
             }
         }
 
@@ -1231,6 +1387,14 @@ namespace CampusNetHelper
         private void SetStatus(string text)
         {
             if (lblStatus != null) lblStatus.Text = text;
+        }
+
+        private void SetFoundText(string text)
+        {
+            if (lblFound == null) return;
+            string s = text ?? "";
+            lblFound.Text = s;
+            lblFound.Visibility = s.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
         // ==================================================================
@@ -2219,7 +2383,7 @@ namespace CampusNetHelper
                      + "，按钮=" + Describe(submit) + "）");
             SetStatus("正在自动登录（第 " + _autoAuthAttempts + "/" + AutoAuthMaxAttempts + " 次）"
                       + "，验证码填的是 " + fill + "…");
-            if (lblFound != null && accountDesc.Length > 0) lblFound.Text = accountDesc;
+            if (accountDesc.Length > 0) SetFoundText(accountDesc);
 
             _submitCalls++;
             _lastSubmittedCaptchaKey = _captchaKey ?? "";
@@ -2833,6 +2997,8 @@ namespace CampusNetHelper
 
         /// <summary>自测用：自动登录流程是不是还在跑（true = 没停手）。</summary>
         internal bool AutoAuthRunningForTest() { return _autoAuthRunning; }
+        internal bool DebugGaveUpFlag() { return _autoAuthGaveUp; }
+        internal int DebugNavCount() { return _navCount; }
 
         /// <summary>自测用：当前手里那张验证码图的身份（src）。空 = 没抓到身份。</summary>
         internal string CaptchaSrcForTest() { return _captchaSrc; }
@@ -3456,7 +3622,7 @@ namespace CampusNetHelper
             if (_autoAuthWatchdog != null) _autoAuthWatchdog.Stop();
             _loadToken++;
             SetStatus("正在打开认证页…");
-            if (lblFound != null) lblFound.Text = "";
+            SetFoundText("");
             try { browser.Navigate(url); }
             catch (Exception ex)
             {
@@ -3517,6 +3683,27 @@ namespace CampusNetHelper
             // 之前的版本就是这么失败的（页面上明明有密码框，却报"没找到"）。
             if (e.Url.ToString().StartsWith("about:", StringComparison.OrdinalIgnoreCase)) return;
 
+            // ⚠️ 断网时 IE 内核会落到内置错误页（res://ieframe.dll/dnserror.htm 等）。
+            //    这时绝不能跑自动补填、也不能把"本轮已处理"标成完成；停掉无意义重试，
+            //    等网络恢复事件（或主窗口恢复）再重新 Navigate 原认证网址。
+            string curUrlStr = e.Url.ToString();
+            string browserUrlStr = "";
+            try { if (browser.Url != null) browserUrlStr = browser.Url.ToString(); } catch { }
+            if (NetProbe.IsIeErrorUrl(curUrlStr)
+                || (browserUrlStr.Length > 0 && NetProbe.IsIeErrorUrl(browserUrlStr)))
+            {
+                _wasOfflineOrErrorPage = true;
+                if (_retryTimer != null) _retryTimer.Stop();
+                HideCaptchaRow();
+                string linkDetail;
+                bool linkUp = NetProbe.HasActivePhysicalLink(out linkDetail);
+                SetStatus(linkUp
+                    ? "认证页加载失败（当前可能未拿到地址或网关尚未响应），网络恢复后会自动刷新，也可点「刷新」重试。"
+                    : "网线未插好或网络已断开，插回网线并恢复连接后会自动刷新认证页。");
+                return;
+            }
+            _wasOfflineOrErrorPage = false;
+
             // 每次文档加载完都刷一下页面上「登录成功自动关闭」那个勾选框的实际状态，
             // 让界面和配置保持一致。
             SyncAutoCloseCheckbox();
@@ -3557,7 +3744,7 @@ namespace CampusNetHelper
 
             if (chkAuto == null || chkAuto.IsChecked != true)
             {
-                SetStatus("页面已加载。点「填表并登录」自动填账号密码。");
+                SetStatus("页面已加载。点「一键登录」自动填账号密码。");
                 return;
             }
 
@@ -4106,11 +4293,8 @@ namespace CampusNetHelper
                 if (SubmitAllowed()) { _oldPathSubmits++; _submitCalls++; SubmitFirstForm(all); }
             }
 
-            if (lblFound != null)
-            {
-                lblFound.Text = "档案命中：「" + profile.Url + "」已填 " + filled + " 项 —— "
-                    + string.Join("、", done.ToArray());
-            }
+            SetFoundText("档案命中：「" + profile.Url + "」已填 " + filled + " 项 —— "
+                + string.Join("、", done.ToArray()));
 
             if (hasCc)
             {
@@ -4435,12 +4619,9 @@ namespace CampusNetHelper
 
                     SetStatus("这个页面有图形验证码 —— 账号密码已经帮你填好，"
                         + "验证码需要你自己看一眼填进去，然后点页面上的「登录」按钮。");
-                    if (lblFound != null)
-                    {
-                        lblFound.Text = "识别结果：账号框「" + Describe(us) + "」 密码框「" + Describe(pw) + "」"
-                            + (us2 != null ? " 附加账号框「" + Describe(us2) + "」" : "")
-                            + "；页面有图形验证码 → 已填好，但不自动提交";
-                    }
+                    SetFoundText("识别结果：账号框「" + Describe(us) + "」 密码框「" + Describe(pw) + "」"
+                        + (us2 != null ? " 附加账号框「" + Describe(us2) + "」" : "")
+                        + "；页面有图形验证码 → 已填好，但不自动提交");
                     return true;
                 }
 
@@ -4457,12 +4638,9 @@ namespace CampusNetHelper
                     return true;
                 }
                 SetStatus("已识别登录框，正在提交…");
-                if (lblFound != null)
-                {
-                    lblFound.Text = "识别结果：账号框「" + Describe(us) + "」 密码框「" + Describe(pw) + "」"
-                        + (us2 != null ? " 附加账号框「" + Describe(us2) + "」" : "")
-                        + " 提交按钮「" + Describe(submit) + "」";
-                }
+                SetFoundText("识别结果：账号框「" + Describe(us) + "」 密码框「" + Describe(pw) + "」"
+                    + (us2 != null ? " 附加账号框「" + Describe(us2) + "」" : "")
+                    + " 提交按钮「" + Describe(submit) + "」");
 
                 _submitCalls++;
                 ClickElement(submit);
@@ -4549,7 +4727,7 @@ namespace CampusNetHelper
                                 + (pageErr.IndexOf("验证码", StringComparison.Ordinal) >= 0
                                     ? "把验证码填进去再点一次页面上的「登录」。"
                                     : "看一眼下面的网页，改完再登一次。"));
-                            if (lblFound != null) lblFound.Text = "服务器返回：" + pageErr;
+                            SetFoundText("服务器返回：" + pageErr);
                         }
                         else
                         {

@@ -175,6 +175,7 @@ namespace CampusNetHelper
             if (IsPortalMode()) NetProbe.WarmUpAsync();
 
             ApplyState(ConnState.Idle, "尚未连接", "选择账号后点击「立即连接」");
+            RefreshModeUi();
 
             // 启动时如果已经存在拨号连接（例如用户先用学校客户端拨上了），
             // 要把状态同步过来 —— 否则界面显示"尚未连接"，与实际不符。
@@ -574,6 +575,16 @@ namespace CampusNetHelper
                 authMode, portalStartupBehavior);
         }
 
+        /// <summary>
+        /// 用户直接勾选/取消「开机静默自启」时落实启动副本。
+        /// 为什么单独抽出来：设置页去掉底部「保存」按钮后，改这个勾需要立刻同步启动文件夹副本，
+        /// 若与管理员计划任务互斥或文件被占用，把原因返回给设置窗提示。
+        /// </summary>
+        internal string ApplySilentSettingFromWindow(bool silent)
+        {
+            return ReconcileStartupCopy(silent);
+        }
+
         /// <summary>设置落盘 + 让"立刻生效"的开关动起来（不含开机自启副本的处理）。</summary>
         private void ApplySettingsCore(bool autoReconnect, bool closeToTray,
             int interval, bool keepAlive, int keepAliveMinutes,
@@ -604,6 +615,7 @@ namespace CampusNetHelper
 
             // 开关可能刚被改掉，立刻生效，不用等下次连接状态变化
             _keepAlive.SetActive(_state == ConnState.Connected && keepAlive, keepAliveMinutes);
+            RefreshModeUi();
         }
 
         /// <summary>
@@ -894,6 +906,10 @@ namespace CampusNetHelper
                     _webAuthWindow.MarkUserTookOver();
                     _webAuthWindow.InitAutoCloseFromSetting();
                 }
+                if (_webAuthWindow.IsCurrentlyOnErrorPage())
+                {
+                    _webAuthWindow.ReloadForNetworkRecovery("打开认证页时发现停在错误页");
+                }
                 _webAuthWindow.Activate();
                 return;
             }
@@ -946,6 +962,10 @@ namespace CampusNetHelper
                 //    而不是假装激活一下就完事。
                 if (!_webAuthWindow.IsBackgroundSilent())
                 {
+                    if (_webAuthWindow.IsCurrentlyOnErrorPage())
+                    {
+                        _webAuthWindow.ReloadForNetworkRecovery("激活认证页时发现停在错误页");
+                    }
                     _webAuthWindow.Activate();
                     return;
                 }
@@ -1187,6 +1207,42 @@ namespace CampusNetHelper
         /// </summary>
         private bool _portalRechecking = false;
 
+        // 网页认证模式的物理网卡链路状态缓存（后台刷新，绝不阻塞 UI 线程）
+        private volatile bool _portalLinkOk = true;
+        private volatile bool _portalHasIp = true;
+        private DateTime _portalLinkCheckedAt = DateTime.MinValue;
+        private int _portalLinkChecking = 0;
+
+        private void RefreshPortalLinkState()
+        {
+            double ttl = (_state == ConnState.WaitingLink) ? 1.5 : 2.0;
+            if ((DateTime.Now - _portalLinkCheckedAt).TotalSeconds < ttl) return;
+            if (Interlocked.CompareExchange(ref _portalLinkChecking, 1, 0) != 0) return;
+
+            ThreadPool.QueueUserWorkItem(delegate(object st)
+            {
+                try
+                {
+                    string detail;
+                    bool linkOk = NetProbe.HasActivePhysicalLink(out detail);
+                    bool hasIp = linkOk && NetProbe.HasValidLocalIpv4();
+                    _portalLinkOk = linkOk;
+                    _portalHasIp = hasIp;
+                    _portalLinkCheckedAt = DateTime.Now;
+                }
+                catch
+                {
+                    _portalLinkOk = true;
+                    _portalHasIp = true;
+                    _portalLinkCheckedAt = DateTime.Now;
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _portalLinkChecking, 0);
+                }
+            });
+        }
+
         /// <summary>
         /// 网页认证模式的主循环。
         ///
@@ -1218,6 +1274,64 @@ namespace CampusNetHelper
             {
                 // 免打扰结束，回到正常评估
                 ApplyState(ConnState.Idle, "尚未连接", "等待认证上网");
+            }
+
+            // 先看物理网卡（网线/Wi-Fi）有没有连上 —— 拔掉网线时不发无意义探测也不瞎开窗
+            RefreshPortalLinkState();
+            if (!_portalLinkOk)
+            {
+                if (_portalOnline)
+                {
+                    _portalOnline = false;
+                    _connectedAt = DateTime.MinValue;
+                    if (lblOnlineTime != null) lblOnlineTime.Text = "";
+                    Log.Warn("网页认证模式：检测到物理网络断开（网线未插好或无线断开），等待恢复");
+                    AddHistory("网络断开 · 等待网线/网络恢复");
+                    if (AutoReconnectEnabled()) _autoReconnectArmed = true;
+                }
+                if (_state != ConnState.WaitingLink)
+                {
+                    _waitingSince = DateTime.Now;
+                    ApplyState(ConnState.WaitingLink, "待机中 · 等待网线/网络",
+                        "网线未插好或网络已断开，恢复后会自动刷新认证。");
+                }
+                RefreshParamCards();
+                return;
+            }
+
+            // 刚从「等待网线/网络」恢复回来：等 DHCP 拿到有效 IP 后自动刷新认证页或恢复检测
+            if (_state == ConnState.WaitingLink)
+            {
+                if (!_portalHasIp && _waitingSince != DateTime.MinValue
+                    && (DateTime.Now - _waitingSince).TotalSeconds < 6)
+                {
+                    ApplyState(ConnState.WaitingLink, "网络已接入 · 正在获取地址",
+                        "网线已接入，正在等待系统分配 IP 地址…");
+                    return;
+                }
+
+                _waitingSince = DateTime.MinValue;
+                _portalReauthAttempts = 0;
+                _autoReconnectAttempts = 0;
+                _portalExhaustedReported = false;
+                _lastAutoTry = DateTime.MinValue;
+                NetProbe.Invalidate();
+                Log.Info("网页认证模式：检测到物理网络已恢复，准备刷新认证状态");
+
+                if (_webAuthWindow != null && _webAuthWindow.IsLoaded)
+                {
+                    _webAuthWindow.ReloadForNetworkRecovery("主窗口检测到网线恢复");
+                    ApplyState(ConnState.Connecting, "正在重新认证…",
+                        "网络已恢复，正在刷新认证页并自动登录");
+                }
+                else
+                {
+                    ApplyState(ConnState.Idle, "网络已恢复", "正在检查认证状态…");
+                    NetProbe.WarmUpAsync();
+                    if (AutoReconnectEnabled()) _autoReconnectArmed = true;
+                }
+                RefreshParamCards();
+                return;
             }
 
             // ⚠️ 必须用 OnlineStale()，不能用 Online()。
@@ -1266,25 +1380,19 @@ namespace CampusNetHelper
             }
             else
             {
+                // 如果早已确认在掉线态，且已武装自动重连，则在后台未跑重新认证时按退避触发下一次尝试
+                // （修复以前 JudgePortalOffline 里因 !_portalOnline 早退导致第 2/3 次重连永远不触发的 bug）
+                if (!_portalOnline)
+                {
+                    if (_autoReconnectArmed && AutoReconnectEnabled() && !quiet && !_portalReauthRunning)
+                    {
+                        TryAutoReconnect();
+                    }
+                    return;
+                }
+
                 // ============================================================
                 // 判定"到底断没断"（2026-10-17 重写，修"认证还有效却说失效"）
-                //
-                // ⚠️⚠️ 老代码的致命缺陷：它在这里 `_portalFailStreak++`，
-                //    而本方法是**每秒**跳一次的 DispatcherTimer，
-                //    探测结果却有 **5 秒缓存**（NetProbe.CacheMs）。
-                //    于是一次真实探测失败，接下来 5 个 tick 读到的都是同一个 false，
-                //    "连续 2 次不通"**两秒内就凑齐了** —— 实际只失败了 1 次！
-                //
-                //    后果就是海辰 2026-10-16 的日志：
-                //      18:54:11 判掉线 → 18:54:13 恢复 → 18:54:21 又判掉线
-                //    网络其实一直好好的，只是那一次探测超时了。
-                //
-                // ✅ 现在改为读 NetProbe 里"**真实探测**的连续失败次数" ——
-                //    它只在真的又发了一次请求、又失败时才 +1，缓存重复读不会加。
-                //
-                // ✅ 并且区分两种失败（这决定了要不要真的重新认证）：
-                //      · 被 302 跳到认证页 → 网关亲口说没认证 = 硬证据，2 次就认
-                //      · 只是超时/被墙     → 认证可能还好着，要 4 次 **且** 网关也不通
                 // ============================================================
                 int realFails = NetProbe.ConsecFailCount();
                 bool sawRedirect = NetProbe.LastFailWasRedirect();
@@ -1292,29 +1400,12 @@ namespace CampusNetHelper
                 // 先用真实失败次数同步本地计数（它只用于状态显示，不再当判据）
                 _portalFailStreak = realFails;
 
-                // ⚠️ 2026-10-17：**判定掉线之前，强制真探一次**。
-                //    理由：走到这里时手上的 false 可能来自 5 秒前的缓存，
-                //    而网络早就恢复了 —— 拿它判掉线等于凭空开一轮重新认证。
-                //    这一条是"假掉线"的最后一道保险：
-                //    真断了的话这次强制探测必然又失败（不亏）；
-                //    已经好了的话它会立刻把连续失败清零，本轮直接不判掉线。
-                //
-                //    成本：只有"看起来要判掉线"的时候才多花一次请求
-                //    （正常上网时根本走不到这里），不会增加日常开销。
                 bool willJudge = ShouldJudgeOffline(realFails, sawRedirect);
 
                 if (willJudge)
                 {
-                    // ⚠️ 复探只排一次 —— 否则每秒 tick 都会排一个新的，
-                    //    复探回来时可能同时判两次掉线、开两轮重新认证。
                     if (_portalRechecking) return;
 
-                    // ⚠️⚠️ 这里**绝不能**在 UI 线程上同步发请求 ——
-                    //    TickPortal 是 DispatcherTimer 回调，跑在 UI 线程；
-                    //    NetProbe.Online(true) 的超时是 6 秒，一旦卡住就是
-                    //    "界面冻 6 秒"（这正是 2026-10-01 审计修过的老问题）。
-                    //    所以：丢给后台线程去复探，本轮先**不判掉线**，
-                    //    等复探结果回来由它自己决定（见下面 PortalRecheckThenJudge）。
                     NetProbe.Invalidate();
                     _portalRechecking = true;
                     Log.Info("网页认证模式：判掉线前复探一次（后台，避免卡界面）");
@@ -1351,10 +1442,6 @@ namespace CampusNetHelper
                     return;
                 }
 
-                // 走到这里 = 已经过了阈值，但还没做"复探确认"。
-                // ⚠️ 下一轮 tick 会先做复探（见上面的 willJudge 分支），
-                //    复探确认不通才真的判掉线。
-                //    这里**什么都不做**，等复探的结论。
                 return;
             }
         }
@@ -1590,9 +1677,14 @@ namespace CampusNetHelper
                 return;
             }
 
-            // 认证窗口已经开着（用户自己开的，或上一轮还没结束）→ 不重复开
+            // 认证窗口已经开着（用户自己开的，或上一轮还没结束）→ 若停在错误页则刷新它，否则不重复开
             if (_webAuthWindow != null && _webAuthWindow.IsLoaded)
             {
+                if (_webAuthWindow.IsCurrentlyOnErrorPage())
+                {
+                    _webAuthWindow.ReloadForNetworkRecovery("自动重连发现认证页停在错误页");
+                    return;
+                }
                 Log.Info("网页认证自动重连：认证页已经开着，交给它自己处理");
                 return;
             }
@@ -1880,6 +1972,14 @@ namespace CampusNetHelper
         /// <summary>自测出口：当前认证方式（原始字符串，用于打印）。</summary>
         internal string DebugAuthModeText() { return AuthMode(); }
 
+        /// <summary>自测出口：临时切换内存里的认证方式并刷新界面，不写入磁盘。</summary>
+        internal void DebugSetAuthModeForTest(string mode)
+        {
+            _settings["AuthMode"] = string.Equals(mode, "portal", StringComparison.OrdinalIgnoreCase)
+                ? "portal" : "dial";
+            RefreshModeUi();
+        }
+
         /// <summary>自测出口：当前是不是"等着用户点气泡"的状态。</summary>
         internal bool DebugPendingPortalReauth() { return _pendingPortalReauth; }
 
@@ -2016,8 +2116,17 @@ namespace CampusNetHelper
                     if (_state == ConnState.Connected || _state == ConnState.Quiet)
                     {
                         AddHistory("定时断网 · " + DateTime.Now.ToString("HH:mm"));
-                        // 参数 false = 不是用户点的 → 不解除自动重连武装（时段结束还要连回来）
-                        DoDisconnect(false);
+                        if (IsPortalMode())
+                        {
+                            // 网页认证没有系统拨号可断，时段内暂停自动重连即可
+                            ApplyState(ConnState.Idle, "定时断网中",
+                                "现在是定时断网时段，网页认证已暂停自动重连，" + TimeOffEnd() + " 后恢复。");
+                        }
+                        else
+                        {
+                            // 参数 false = 不是用户点的 → 不解除自动重连武装（时段结束还要连回来）
+                            DoDisconnect(false);
+                        }
                     }
                     else
                     {
@@ -2557,14 +2666,14 @@ namespace CampusNetHelper
             if (btnMainAction != null)
             {
                 btnMainAction.IsEnabled = !busy;
-                if (state == ConnState.Connected) btnMainAction.Content = "重新连接";
-                else if (state == ConnState.Connecting) btnMainAction.Content = "连接中…";
-                else btnMainAction.Content = "立即连接";
             }
             if (btnDisconnect != null)
             {
                 btnDisconnect.IsEnabled = !busy && state == ConnState.Connected;
             }
+
+            // 按当前连接模式统一刷新按钮文案、断开按钮显隐与模式信息
+            RefreshModeUi();
 
             // 质量监测跟着连接状态走：连上就开始测，断开就停
             _quality.SetActive(state == ConnState.Connected);
@@ -2579,6 +2688,70 @@ namespace CampusNetHelper
 
             RefreshStatusVisualWith(title, detail);
             UpdateTrayState(title);
+        }
+
+        /// <summary>
+        /// 按当前模式（拨号 / 网页认证）统一切换主界面、引导文案与托盘菜单，避免两种模式互相串场。
+        /// </summary>
+        internal void RefreshModeUi()
+        {
+            bool portal = IsPortalMode();
+
+            if (btnMainAction != null)
+            {
+                if (_state == ConnState.Connecting)
+                {
+                    btnMainAction.Content = portal ? "认证中…" : "连接中…";
+                }
+                else if (_state == ConnState.Connected)
+                {
+                    btnMainAction.Content = portal ? "打开认证页" : "重新连接";
+                }
+                else
+                {
+                    btnMainAction.Content = portal ? "一键认证" : "立即连接";
+                }
+            }
+
+            // 网页认证没有系统拨号连接可断，隐藏宽带断开按钮，避免用户误以为能踢下线
+            if (btnDisconnect != null)
+            {
+                btnDisconnect.Visibility = portal ? Visibility.Collapsed : Visibility.Visible;
+            }
+
+            if (lblCurrentMode != null)
+            {
+                lblCurrentMode.Text = portal ? "网页认证" : "系统宽带拨号";
+            }
+            if (lblCurrentModeDesc != null)
+            {
+                lblCurrentModeDesc.Text = portal
+                    ? "打开认证页面自动填表、识别验证码并提交；断网重插后自动刷新。"
+                    : "使用系统宽带连接拨号上网，支持开机静默自动连接与断开重连。";
+            }
+
+            if (_firstRunStep1 != null && _firstRunStep2 != null)
+            {
+                if (portal)
+                {
+                    _firstRunStep1.Text = "① 点右边「管理账号」填写校园网账号与密码并保存";
+                    _firstRunStep2.Text = "② 点上方「一键认证」（首次打开可在认证页右上角「配置」里填认证网址）";
+                }
+                else
+                {
+                    _firstRunStep1.Text = "① 点右边「管理账号」→ 从下拉框选你的宽带连接 → 点「导入」→「保存」";
+                    _firstRunStep2.Text = "② 回到主界面，点「立即连接」。以后双击打开、点一下就上网。";
+                }
+            }
+
+            if (trayMiDial != null)
+            {
+                trayMiDial.Text = portal ? "打开网页认证" : "连接上网";
+            }
+            if (trayMiDisconnect != null)
+            {
+                trayMiDisconnect.Visible = !portal;
+            }
         }
 
         /// <summary>重新渲染状态条（主题变化时也会调用）。</summary>
@@ -2683,10 +2856,10 @@ namespace CampusNetHelper
         {
             if (_state == ConnState.Connecting || _state == ConnState.Disconnecting) return;
 
-            // 网页认证模式：「立即连接」= 打开认证页去登录，不是拨号
+            // 网页认证模式：「一键认证」统一走 OpenWebAuthWindow，遵守存盘设置里的自动关闭选项
             if (IsPortalMode())
             {
-                OpenWebAuthWindowOnStartup();
+                OpenWebAuthWindow();
                 return;
             }
 
@@ -2875,6 +3048,12 @@ namespace CampusNetHelper
 
         private void DoDisconnect(bool userInitiated)
         {
+            if (IsPortalMode())
+            {
+                if (userInitiated) _autoReconnectArmed = false;
+                Log.Info("当前处于网页认证模式，跳过宽带拨号断开操作");
+                return;
+            }
             if (_current == null) return;
 
             ApplyState(ConnState.Disconnecting, "正在断开…", "正在结束拨号连接");
@@ -3598,7 +3777,7 @@ namespace CampusNetHelper
             trayMenu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
             trayMenu.Items.Add("显示主窗口", null, delegate(object s, EventArgs e) { ShowMainWindow(); });
             trayMiDial = new System.Windows.Forms.ToolStripMenuItem("连接上网", null,
-                delegate(object s, EventArgs e) { Dispatcher.Invoke(delegate() { StartDial(false, false); }); });
+                delegate(object s, EventArgs e) { Dispatcher.Invoke(delegate() { BtnMainAction_Click(null, null); }); });
             trayMenu.Items.Add(trayMiDial);
             trayMiDisconnect = new System.Windows.Forms.ToolStripMenuItem("断开连接", null,
                 delegate(object s, EventArgs e) { Dispatcher.Invoke(delegate() { DoDisconnect(true); }); });
@@ -3710,11 +3889,15 @@ namespace CampusNetHelper
             UpdateTrayIcon();
             if (trayMiDial != null)
             {
-                trayMiDial.Enabled = _state != ConnState.Connected && _state != ConnState.Connecting;
+                if (IsPortalMode())
+                    trayMiDial.Enabled = _state != ConnState.Connecting;
+                else
+                    trayMiDial.Enabled = _state != ConnState.Connected && _state != ConnState.Connecting;
             }
             if (trayMiDisconnect != null)
             {
-                trayMiDisconnect.Enabled = _state == ConnState.Connected;
+                trayMiDisconnect.Visible = !IsPortalMode();
+                trayMiDisconnect.Enabled = !IsPortalMode() && _state == ConnState.Connected;
             }
         }
 

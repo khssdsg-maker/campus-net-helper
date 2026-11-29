@@ -75,6 +75,7 @@ namespace CampusNetHelper
                 TestHintShownOnRealPage();
                 TestCaptchaOcr();
                 TestCaptchaArith();
+                TestPortalLinkRecoveryAndModeUi();
 
                 W("================ 界面自测 结束 ================");
             }
@@ -3378,6 +3379,85 @@ namespace CampusNetHelper
             }
             finally
             {
+                try { if (mw != null) mw.Close(); } catch { }
+            }
+        }
+
+        private static void TestPortalLinkRecoveryAndModeUi()
+        {
+            W("");
+            W("---- 用例：断网错误页识别、恢复刷新与模式 UI 分流 ----");
+
+            MainWindow mw = null;
+            WebAuthWindow wa = null;
+            try
+            {
+                // ① IE 断网错误页 URL 判定
+                bool e1 = NetProbe.IsIeErrorUrl("res://ieframe.dll/dnserror.htm#http://10.6.6.6/");
+                bool e2 = NetProbe.IsIeErrorUrl("res://ieframe.dll/navcancl.htm");
+                bool e3 = NetProbe.IsIeErrorUrl("");
+                bool n1 = NetProbe.IsIeErrorUrl("http://10.6.6.6/login");
+                bool n2 = NetProbe.IsIeErrorUrl("https://gitee.com/");
+                bool urlOk = e1 && e2 && e3 && !n1 && !n2;
+                W("① IE 错误页判定: err=(" + e1 + "," + e2 + "," + e3 + ") normal=(" + n1 + "," + n2 + ")");
+
+                // ② 主界面按模式分流（网页认证隐藏宽带断开按钮，拨号模式显示）
+                mw = new MainWindow(false);
+                mw.Width = 860;
+                mw.Height = 700;
+                mw.Left = -4000;
+                mw.Top = -4000;
+                mw.ShowInTaskbar = false;
+                mw.Show();
+                Pump();
+
+                mw.DebugSetAuthModeForTest("portal");
+                Pump();
+                bool portalHideDisconn = (mw.btnDisconnect != null && mw.btnDisconnect.Visibility == Visibility.Collapsed);
+                string portalBtnText = (mw.btnMainAction != null && mw.btnMainAction.Content != null)
+                    ? mw.btnMainAction.Content.ToString() : "";
+
+                mw.DebugSetAuthModeForTest("dial");
+                Pump();
+                bool dialShowDisconn = (mw.btnDisconnect != null && mw.btnDisconnect.Visibility == Visibility.Visible);
+                string dialBtnText = (mw.btnMainAction != null && mw.btnMainAction.Content != null)
+                    ? mw.btnMainAction.Content.ToString() : "";
+
+                bool modeUiOk = portalHideDisconn && dialShowDisconn
+                    && (portalBtnText == "一键认证" || portalBtnText == "打开认证页")
+                    && (dialBtnText == "立即连接" || dialBtnText == "重新连接");
+                W("② 模式分流 UI: portal隐藏断开=" + portalHideDisconn + "(" + portalBtnText + ")"
+                    + " dial显示断开=" + dialShowDisconn + "(" + dialBtnText + ")");
+
+                // ③ 网络恢复刷新认证页会重置停手标志并重新触发导航
+                wa = new WebAuthWindow(mw);
+                wa.Left = -4000;
+                wa.Top = -4000;
+                wa.ShowInTaskbar = false;
+                wa.LoadUrlForTest("about:blank");
+                wa.Show();
+                Pump();
+
+                int navBefore = wa.DebugNavCount();
+                wa.ReloadForNetworkRecovery("自测模拟网线恢复");
+                Pump();
+                int navAfter = wa.DebugNavCount();
+                bool gaveUp = wa.DebugGaveUpFlag();
+                bool reloadOk = (navAfter == navBefore + 1) && !gaveUp;
+                W("③ 恢复刷新认证页: nav " + navBefore + " -> " + navAfter + ", gaveUp=" + gaveUp);
+
+                bool ok = urlOk && modeUiOk && reloadOk;
+                W("结果：" + (ok
+                    ? "通过 —— 错误页识别准确、拨号/网页模式 UI 隔离生效、恢复刷新能重新导航并清零额度。"
+                    : "不通过 —— 请检查上面三项细节。"));
+            }
+            catch (Exception ex)
+            {
+                W("结果：不通过 —— 异常: " + ex.Message);
+            }
+            finally
+            {
+                try { if (wa != null) wa.Close(); } catch { }
                 try { if (mw != null) mw.Close(); } catch { }
             }
         }
